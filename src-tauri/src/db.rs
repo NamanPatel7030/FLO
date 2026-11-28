@@ -99,6 +99,8 @@ impl Db {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            -- deleted rows (a removed note, a forgotten word) are overwritten with zeros, not just unlinked
+            PRAGMA secure_delete = ON;
             CREATE TABLE IF NOT EXISTS dictations(
               id TEXT PRIMARY KEY, created_at TEXT NOT NULL, app TEXT NOT NULL, mode TEXT NOT NULL,
               raw_text TEXT NOT NULL, final_text TEXT NOT NULL, words INTEGER NOT NULL,

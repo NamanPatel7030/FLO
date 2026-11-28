@@ -8,6 +8,8 @@
 // Never translates and never changes the script: Hindi stays in Devanagari, Gujarati in Gujarati,
 // Hinglish in English letters.
 
+import { hinglish, hinglishCase } from './hinglish';
+
 export interface CleanupOptions {
   /** the recognizer's BCP-47 tag (null = the phone's language) */
   lang: string | null;
@@ -15,6 +17,8 @@ export interface CleanupOptions {
   punctuation: boolean;
   /** the user's words and names, spelled their way */
   words: string[];
+  /** Hinglish: Hindi heard in Devanagari is written in English letters first (lib/hinglish.ts) */
+  romanize?: boolean;
 }
 
 const FILLERS = ['um', 'uh', 'erm', 'uhm', 'hmm', 'mm'];
@@ -126,7 +130,10 @@ function capitalise(s: string): string {
 export function cleanDictation(raw: string, o: CleanupOptions): string {
   let s = raw.replace(SPACE, ' ').trim();
   if (!s) return '';
-  if (o.lang?.toLowerCase().startsWith('gu')) s = s.replace(/[।॥]/g, '.');
+  if (o.romanize) s = hinglishCase(hinglish(s));
+  // Hinglish is typed like English: capitals, "I", a full stop (never a danda)
+  const lang = o.romanize ? 'en-IN' : o.lang;
+  if (lang?.toLowerCase().startsWith('gu')) s = s.replace(/[।॥]/g, '.');
 
   for (const [p, nl] of BREAKS) s = s.replace(new RegExp(`[ ,;:]*${phrase(p).source}[,.;:]*[ ]*`, 'giu'), ` ${nl} `);
   for (const [p, mark] of PUNCT) s = s.replace(new RegExp(`[ ,.;:।]*${phrase(p).source}[,.;:।]*`, 'giu'), `${mark} `);
@@ -150,14 +157,14 @@ export function cleanDictation(raw: string, o: CleanupOptions): string {
   }
   s = tidy(s);
   if (!s) return '';
-  if (englishish(o.lang)) s = s.replace(/(?<![\p{L}\p{M}'’])i(?![\p{L}\p{M}])/gu, 'I');
+  if (englishish(lang)) s = s.replace(/(?<![\p{L}\p{M}'’])i(?![\p{L}\p{M}])/gu, 'I');
   s = capitalise(s);
 
   if (o.punctuation) {
     const last = s[s.length - 1];
     const words = s.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length;
     if (/[\p{L}\p{M}\p{N}]/u.test(last) && (words >= 6 || /[.!?।]/u.test(s))) {
-      s += o.lang?.toLowerCase().startsWith('hi') ? '।' : '.';
+      s += lang?.toLowerCase().startsWith('hi') ? '।' : '.';
     }
   }
   return s;

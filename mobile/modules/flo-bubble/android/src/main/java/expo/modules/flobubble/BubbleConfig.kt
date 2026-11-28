@@ -49,6 +49,8 @@ internal data class BubbleConfig(
   val langTag: String? = null,
   /** Android 14+: languages the recognizer may switch between (when [langTag] is null) */
   val langDetect: List<String> = emptyList(),
+  /** Hinglish: write Hindi the recognizer heard (Devanagari) in English letters (FloRoman) */
+  val romanize: Boolean = false,
   /** "auto": best recognizer online, on-device offline. "device": always on-device. */
   val engine: String = "auto",
   /** "pause": stop when you stop talking. "tap": keep listening through pauses until tapped. */
@@ -135,6 +137,7 @@ internal data class BubbleConfig(
         sounds = j.optBoolean("sounds", d.sounds),
         langTag = if (j.isNull("langTag")) null else j.optString("langTag").takeIf { it.isNotBlank() },
         langDetect = strings(j.optJSONArray("langDetect")),
+        romanize = j.optBoolean("romanize", d.romanize),
         engine = str("engine", setOf("auto", "device"), d.engine),
         stopOn = str("stopOn", setOf("pause", "tap"), d.stopOn),
         cleanup = j.optBoolean("cleanup", d.cleanup),

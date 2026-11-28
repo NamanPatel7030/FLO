@@ -181,6 +181,141 @@ mod imp {
 
 pub use imp::OnnxAsr;
 
+/// Where the voice is in a clip, by a neural voice-activity model (Silero VAD through
+/// sherpa-onnx; `audio::voiced_ms` is the energy rule used everywhere else). Energy can't tell
+/// typing, a fan or a bump from a voice; this model can, so a recording without speech is never
+/// handed to Whisper, which would write a sentence for it ("And I'll see you next time.").
+#[cfg(all(target_os = "macos", feature = "diarize"))]
+pub mod vad {
+    use parking_lot::Mutex;
+    use std::path::Path;
+
+    /// Silero's frame: 32 ms at 16 kHz.
+    const WINDOW: usize = 512;
+
+    /// The model itself (1.8 MB, MIT; see silero_vad.LICENSE next to this file), shipped inside
+    /// the app so the check works offline from the first clip.
+    pub const MODEL: &[u8] = include_bytes!("silero_vad.onnx");
+    pub const MODEL_SHA256: &str = "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28";
+    /// Silero's default speech-probability cut. On Flo's bench it finds 0 ms of speech in typing,
+    /// fans, a hum and a bump, and at least 660 ms in every spoken clip down to -45 dBFS.
+    pub const THRESHOLD: f32 = 0.5;
+
+    /// The model as a file in `dir` (the speech models' folder; sherpa-onnx loads from a path),
+    /// written on first use and again if it isn't the shipped one.
+    pub fn model_file(dir: &Path) -> Option<std::path::PathBuf> {
+        let p = dir.join(".silero_vad.onnx");
+        if p.metadata().map(|m| m.len()).ok() != Some(MODEL.len() as u64) {
+            std::fs::write(&p, MODEL).ok()?;
+        }
+        Some(p)
+    }
+
+    /// Is there a voice in this clip (already trimmed and brought to a normal level)? None when
+    /// the model can't run: the caller then goes by the energy rule alone, as before.
+    pub fn has_speech(dir: &Path, samples: &[f32]) -> Option<bool> {
+        Some(!speech_spans(&model_file(dir)?, samples, THRESHOLD)?.is_empty())
+    }
+
+    static DETECTOR: Mutex<Option<(String, sherpa_onnx::VoiceActivityDetector)>> = Mutex::new(None);
+
+    /// Speech stretches in `samples` (16 kHz mono) as sample ranges, or None when the model can't
+    /// be loaded. `threshold` is Silero's speech probability cut (0.5 is its default).
+    pub fn speech_spans(model: &Path, samples: &[f32], threshold: f32) -> Option<Vec<(usize, usize)>> {
+        let key = format!("{}@{threshold}", model.display());
+        let mut g = DETECTOR.lock();
+        if g.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut c = sherpa_onnx::VadModelConfig::default();
+            c.silero_vad.model = Some(model.to_string_lossy().to_string());
+            c.silero_vad.threshold = threshold;
+            c.silero_vad.min_silence_duration = 0.3;
+            c.silero_vad.min_speech_duration = 0.1;
+            c.silero_vad.window_size = WINDOW as i32;
+            c.silero_vad.max_speech_duration = 120.0;
+            c.sample_rate = crate::audio::TARGET_RATE as i32;
+            c.num_threads = 1;
+            *g = Some((key, sherpa_onnx::VoiceActivityDetector::create(&c, 130.0)?));
+        }
+        let (_, d) = g.as_ref()?;
+        d.reset();
+        d.clear();
+        for w in samples.chunks(WINDOW) {
+            if w.len() == WINDOW {
+                d.accept_waveform(w);
+            } else {
+                // the last, short frame padded with silence
+                let mut last = w.to_vec();
+                last.resize(WINDOW, 0.0);
+                d.accept_waveform(&last);
+            }
+        }
+        d.flush();
+        let mut out = vec![];
+        while let Some(seg) = d.front() {
+            let start = seg.start().max(0) as usize;
+            out.push((start.min(samples.len()), (start + seg.n().max(0) as usize).min(samples.len())));
+            drop(seg);
+            d.pop();
+        }
+        Some(out)
+    }
+
+    /// Free the model (with the speech models, when Flo has been idle).
+    pub fn unload() {
+        *DETECTOR.lock() = None;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn noise(n: usize, level: f32, seed: u32) -> Vec<f32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    ((x as f32 / u32::MAX as f32) * 2.0 - 1.0) * level
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_shipped_model_is_the_pinned_one() {
+            use sha2::{Digest, Sha256};
+            let hex: String = Sha256::digest(MODEL).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, MODEL_SHA256);
+        }
+
+        #[test]
+        fn sound_without_a_voice_has_no_speech() {
+            let dir = std::env::temp_dir().join(format!("flo-vad-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // a fan, typing (short loud clicks), a hum, digital silence: energy calls some of these
+            // speech, the voice-activity model none
+            let fan = noise(16_000 * 3, 0.05, 7);
+            let mut typing = noise(16_000 * 3, 0.001, 9);
+            for k in 0..10 {
+                for (i, v) in noise(160, 0.3, 11 + k).into_iter().enumerate() {
+                    typing[4_000 + k as usize * 4_000 + i] += v;
+                }
+            }
+            let hum: Vec<f32> = (0..16_000 * 3).map(|i| (i as f32 * 0.047).sin() * 0.1).collect();
+            assert!(crate::audio::voiced_ms(&typing) > 0, "the energy rule hears typing as speech");
+            for (name, clip) in [("fan", fan), ("typing", typing), ("hum", hum), ("silence", vec![0.0; 16_000 * 2])] {
+                assert_eq!(has_speech(&dir, &clip), Some(false), "{name}");
+                assert_eq!(speech_spans(&model_file(&dir).unwrap(), &clip, THRESHOLD), Some(vec![]), "{name}");
+            }
+            // the file is written once and reused; a damaged copy is replaced
+            let f = model_file(&dir).unwrap();
+            std::fs::write(&f, b"broken").unwrap();
+            assert_eq!(std::fs::metadata(model_file(&dir).unwrap()).unwrap().len(), MODEL.len() as u64);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

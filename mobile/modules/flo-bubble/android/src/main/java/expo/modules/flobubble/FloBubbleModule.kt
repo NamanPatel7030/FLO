@@ -32,6 +32,12 @@ class FloBubbleModule : Module() {
     /** Is the accessibility service switched on in Android settings? */
     Function("isServiceOn") { serviceOn(ctx) }
 
+    /**
+     * Is the service connected right now? "On" in settings isn't enough: Android can stop it in the
+     * background and not bring it back, and then only switching it off and on again helps.
+     */
+    Function("isServiceRunning") { FloBubbleRunning.get() }
+
     /** Straight to Flo's switch in Accessibility where the phone allows it, else the list with Flo highlighted. */
     Function("openSettings") { openAccessibility(ctx) }
 

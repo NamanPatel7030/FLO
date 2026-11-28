@@ -1,0 +1,181 @@
+{
+ "_": "Shared cases for Hinglish romanization: src/lib/hinglish.ts (jest) and FloRoman.kt (gradle unit test) must both pass every one.",
+ "cases": [
+  [
+   "मुझे कल मीटिंग में जाना है",
+   "mujhe kal meeting mein jana hai"
+  ],
+  [
+   "क्या आप आज ऑफिस आ रहे हैं",
+   "kya aap aaj office aa rahe hain"
+  ],
+  [
+   "करना",
+   "karna"
+  ],
+  [
+   "लड़का",
+   "ladka"
+  ],
+  [
+   "समझना",
+   "samajhna"
+  ],
+  [
+   "कमल",
+   "kamal"
+  ],
+  [
+   "मतलब",
+   "matlab"
+  ],
+  [
+   "जानवर",
+   "janvar"
+  ],
+  [
+   "सकता",
+   "sakta"
+  ],
+  [
+   "आदमी",
+   "aadmi"
+  ],
+  [
+   "लेकिन",
+   "lekin"
+  ],
+  [
+   "नमस्ते",
+   "namaste"
+  ],
+  [
+   "बदलना",
+   "badalna"
+  ],
+  [
+   "किताब",
+   "kitab"
+  ],
+  [
+   "काम",
+   "kaam"
+  ],
+  [
+   "नाम",
+   "naam"
+  ],
+  [
+   "बात",
+   "baat"
+  ],
+  [
+   "रात",
+   "raat"
+  ],
+  [
+   "खाना",
+   "khana"
+  ],
+  [
+   "दूर",
+   "door"
+  ],
+  [
+   "शुरू",
+   "shuru"
+  ],
+  [
+   "ज़रूर",
+   "zaroor"
+  ],
+  [
+   "जरूर",
+   "zaroor"
+  ],
+  [
+   "पढ़ना",
+   "padhna"
+  ],
+  [
+   "ज्ञान",
+   "gyaan"
+  ],
+  [
+   "आ",
+   "aa"
+  ],
+  [
+   "दोस्त",
+   "dost"
+  ],
+  [
+   "सत्य",
+   "satya"
+  ],
+  [
+   "हूँ",
+   "hoon"
+  ],
+  [
+   "कहाँ",
+   "kahan"
+  ],
+  [
+   "नहीं",
+   "nahi"
+  ],
+  [
+   "संभव",
+   "sambhav"
+  ],
+  [
+   "हिंदी",
+   "hindi"
+  ],
+  [
+   "अंदर",
+   "andar"
+  ],
+  [
+   "घर",
+   "ghar"
+  ],
+  [
+   "जगह",
+   "jagah"
+  ],
+  [
+   "फ़ोन",
+   "phone"
+  ],
+  [
+   "थैंक यू",
+   "thank you"
+  ],
+  [
+   "किताबें",
+   "kitabein"
+  ],
+  [
+   "मैं ठीक हूं। आप कैसे हैं",
+   "main theek hoon. aap kaise hain"
+  ],
+  [
+   "२ बजे call करो",
+   "2 baje call karo"
+  ],
+  [
+   "hello world",
+   "hello world"
+  ],
+  [
+   "",
+   ""
+  ],
+  [
+   "Send it कल सुबह",
+   "Send it kal subah"
+  ]
+ ]
+}

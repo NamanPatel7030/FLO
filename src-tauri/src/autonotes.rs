@@ -410,12 +410,49 @@ pub fn look(denylist: &[String], recording: bool) -> Signals {
     }
 }
 
+/// What one look saw, in a line fit for the log: app names, kinds of meeting window and counts,
+/// never a window title or a meeting's name.
+pub fn look_summary(sig: &Signals, open_events: usize, recording: bool) -> String {
+    let mic = match &sig.mic_apps {
+        Some(a) if a.is_empty() => "nobody".to_string(),
+        Some(a) => a.iter().map(|x| x.rsplit('.').next().unwrap_or(x).to_string()).collect::<Vec<_>>().join("+"),
+        None => format!("unknown (in use: {})", sig.mic_any),
+    };
+    let windows: Vec<String> = sig.windows.iter().map(|w| format!("{}{}", w.kind, if w.code.is_some() { " (code)" } else { "" })).collect();
+    format!(
+        "meetings open {open_events}, mic held by {mic}, meeting windows [{}], zoom meeting {}, denied {}, in a call {}, recording {recording}",
+        windows.join(", "),
+        sig.zoom_meeting,
+        sig.denied,
+        in_call(sig)
+    )
+}
+
+/// Log a look when it differs from the last one (a few lines per meeting, not one every 4 s), so
+/// "why didn't it start / stop" can be read from the log afterwards.
+fn note_look(sig: &Signals, open_events: usize, recording: bool) {
+    static LAST: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+    let now = look_summary(sig, open_events, recording);
+    let mut last = LAST.lock();
+    if *last != now {
+        log::info!("autonotes: {now}");
+        *last = now;
+    }
+}
+
 /// One tick of automatic notes (called by `meeting_detect` every ~4 s). Returns true when Flo is
 /// recording a meeting automatically (so the "Take notes?" prompt stays quiet).
 pub async fn tick(st: &Shared) -> bool {
     let on = enabled(st);
     let recording_auto = recording_occurrence().is_some();
     if !on && !recording_auto {
+        // said once per run: two real meetings were recorded by hand and the log couldn't tell
+        // whether automatic notes had missed them or were simply off (they were off)
+        static SAID_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let g = st.settings().google;
+            log::info!("autonotes: off (automatic notes {}, agreed {}, calendar {}); meetings are recorded only when started by hand", g.auto_notes, g.auto_notes_consent, google::calendar_on(&g));
+        }
         return false;
     }
     let events = if on { candidates(&google::cached_events(st), &google::notes_prefs(st)) } else { vec![] };
@@ -427,6 +464,7 @@ pub async fn tick(st: &Shared) -> bool {
     let denylist = st.settings().attention_denylist;
     let rec = current.is_some();
     let sig = tokio::task::spawn_blocking(move || look(&denylist, rec)).await.unwrap_or_default();
+    note_look(&sig, events.iter().filter(|e| e.start - LEAD_SECS <= now && now < e.end).count(), rec);
     let action = {
         let mut g = MACHINE.lock();
         let m = g.get_or_insert_with(Machine::default);
@@ -475,6 +513,21 @@ pub async fn tick(st: &Shared) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_is_logged_without_titles_or_meeting_names() {
+        let sig = Signals {
+            mic_apps: Some(vec!["com.google.Chrome".into()]),
+            windows: vec![CallWindow { app: "Google Chrome".into(), title: "Meet - Secret acquisition sync abc-defg-hij".into(), kind: "meet", code: Some("abc-defg-hij".into()) }],
+            ..Default::default()
+        };
+        let line = look_summary(&sig, 1, false);
+        assert_eq!(line, "meetings open 1, mic held by Chrome, meeting windows [meet (code)], zoom meeting false, denied false, in a call true, recording false");
+        assert!(!line.contains("Secret") && !line.contains("abc-defg"));
+        // nobody on the mic: not in a call, and it says so
+        let idle = look_summary(&Signals { mic_apps: Some(vec![]), ..Default::default() }, 0, false);
+        assert!(idle.contains("mic held by nobody") && idle.contains("in a call false"), "{idle}");
+    }
 
     const T0: i64 = 1_800_000_000; // a meeting starts here
 

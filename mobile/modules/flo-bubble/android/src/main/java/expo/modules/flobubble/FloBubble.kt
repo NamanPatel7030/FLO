@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Point
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -76,6 +77,11 @@ internal class FloBubble(private val ctx: Context, private val wm: WindowManager
   private var caption: TextView? = null
   private var captionParams: WindowManager.LayoutParams? = null
   private var offline = false
+
+  /** the text field being typed in (screen pixels): the bubble's default spot steps aside from it */
+  private var field: Rect? = null
+  /** a finger is on the bubble */
+  private var touching = false
 
   private val tuck = Runnable { tuckAway() }
   private val idle = Runnable { if (orb?.state == FloOrb.State.IDLE && !listener.busy()) listener.onIdle() }
@@ -149,6 +155,29 @@ internal class FloBubble(private val ctx: Context, private val wm: WindowManager
     if (o.state == FloOrb.State.IDLE) o.alpha = restAlpha()
     if (!canTuck()) untuck(true) else scheduleTuck()
     scheduleIdle()
+  }
+
+  /**
+   * The field being typed in moved or changed (null: none). Until you drag the bubble somewhere
+   * yourself, it rests just above that field instead of on top of your text.
+   */
+  fun avoid(r: Rect?) {
+    if (r == field) return
+    field = r?.let { Rect(it) }
+    if (root != null && glide == null && !touching && Prefs.dockY(ctx) < 0f) reposition()
+  }
+
+  /** [y] moved clear of the field being typed in, when the body would cover it. */
+  private fun clear(y: Int, screen: Point): Int {
+    val a = field ?: return y
+    if (a.isEmpty || a.height() > screen.y * 0.3f) return y // a whole-screen editor: nowhere to step to
+    val gap = ctx.dp(6)
+    val top = y + pad
+    if (top + bodyH < a.top - gap || top > a.bottom + gap) return y
+    val left = if (rightSide()) screen.x - edge - bodyW else edge
+    if (left + bodyW < a.left || left > a.right) return y
+    val above = a.top - gap - bodyH - pad
+    return if (above >= ctx.dp(40) - pad) above else clampY(a.bottom + gap - pad, screen)
   }
 
   /** After a rotation (or "Reset position" in the app): back on its side at the same relative spot. */
@@ -238,7 +267,7 @@ internal class FloBubble(private val ctx: Context, private val wm: WindowManager
     p.x = if (!cfg.docked && fx >= 0f) clampX((fx * screen.x).roundToInt(), screen) else restX(rightSide(), screen)
     val f = if (cfg.rememberPosition) Prefs.dockY(ctx) else -1f
     val y = if (f < 0f) (screen.y * 0.56f).roundToInt() else (f * screen.y).roundToInt()
-    p.y = clampY(y, screen)
+    p.y = if (f < 0f && cfg.docked) clear(clampY(y, screen), screen) else clampY(y, screen)
   }
 
   private fun clampY(y: Int, screen: Point): Int {
@@ -372,6 +401,7 @@ internal class FloBubble(private val ctx: Context, private val wm: WindowManager
       when (ev.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
           active = true
+          touching = true
           downX = ev.rawX; downY = ev.rawY
           dragging = false; held = false; talking = false; overTarget = false
           velocity?.recycle()
@@ -419,6 +449,7 @@ internal class FloBubble(private val ctx: Context, private val wm: WindowManager
           scheduleIdle()
           velocity?.recycle(); velocity = null
           dragging = false; held = false; talking = false
+          touching = false
           main.post { active = false }
         }
       }

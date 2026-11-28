@@ -41,6 +41,7 @@ mod skillgen;
 mod mcp;
 mod media;
 mod meeting_detect;
+mod meeting_polish;
 mod autonotes;
 mod model;
 mod platform;
@@ -580,9 +581,11 @@ fn init_logging() {
         let path = dir.join("flo.log");
         if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
             let _ = std::fs::rename(&path, dir.join("flo.old.log"));
+            settings::restrict(&dir.join("flo.old.log"));
         }
         if std::fs::create_dir_all(&dir).is_ok() {
-            if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            // only this user may read the log (0600)
+            if let Ok(f) = settings::append_private(&path) {
                 b.target(env_logger::Target::Pipe(Box::new(f)));
             }
         }
@@ -776,6 +779,8 @@ pub fn run() {
             commands::set_event_notes,
             commands::start_event_notes,
             commands::meeting_followup_draft,
+            commands::meeting_ask,
+            commands::meeting_progress,
             commands::gmail_sync_now,
             commands::confirm_action,
             commands::stop_agent,
@@ -930,6 +935,7 @@ pub fn run() {
             let st_mic = st.clone();
             audio::spawn_watchdog(move || st_mic.session.lock().is_some() || st_mic.meeting.lock().is_some() || handsfree::is_active());
             meeting_detect::spawn(st.clone());
+            meeting::recover_interrupted(st.clone());
             slack::spawn(st.clone());
             google::spawn(st.clone());
             match st.db.backfill_due_dates() {

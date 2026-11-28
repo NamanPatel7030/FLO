@@ -37,6 +37,76 @@ pub const CAPTURE_MIC: &str = "mic";
 
 static MODEL_DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+/// What Flo is doing with a meeting after Stop (the note shows it: nothing "hangs").
+pub const EV_PROGRESS: &str = "flo://meeting-progress";
+
+/// One step of writing a meeting up.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub note_id: String,
+    /// transcribing | speakers | polishing | notes | done
+    pub stage: String,
+    /// clips still to transcribe (stage "transcribing")
+    pub left: usize,
+}
+
+/// The notes as they are being written (the model's reply so far), so the first lines show a
+/// second or two after Stop instead of after the whole write-up.
+pub const EV_DRAFT: &str = "flo://meeting-notes-draft";
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotesDraft {
+    pub note_id: String,
+    pub summary: String,
+}
+
+static PROGRESS: parking_lot::Mutex<Option<Progress>> = parking_lot::Mutex::new(None);
+
+/// The step a note is at right now (None: nothing is being written up for it).
+pub fn progress(note_id: &str) -> Option<Progress> {
+    PROGRESS.lock().clone().filter(|p| p.note_id == note_id && p.stage != "done")
+}
+
+fn set_progress(st: &Shared, note_id: &str, stage: &str, left: usize) {
+    let p = Progress { note_id: note_id.to_string(), stage: stage.to_string(), left };
+    let changed = {
+        let mut g = PROGRESS.lock();
+        let changed = g.as_ref() != Some(&p);
+        *g = (stage != "done").then(|| p.clone());
+        changed
+    };
+    if changed {
+        st.emit(EV_PROGRESS, p);
+    }
+}
+
+/// The step in words, for the notch while it shows "thinking" after Stop.
+pub fn progress_label(stage: &str, left: usize) -> Option<String> {
+    Some(match stage {
+        "transcribing" if left > 1 => format!("Transcribing the last {left} clips…"),
+        "transcribing" => "Transcribing the last words…".to_string(),
+        "speakers" => "Working out who said what…".to_string(),
+        "polishing" => "Tidying the transcript…".to_string(),
+        "notes" => "Writing the notes…".to_string(),
+        _ => return None,
+    })
+}
+
+/// A step of the stop sequence: the note page's progress line and the notch's message.
+fn stop_step(st: &Shared, note_id: &str, stage: &str, left: usize) {
+    let before = PROGRESS.lock().clone();
+    set_progress(st, note_id, stage, left);
+    if before.as_ref().map(|p| (p.stage.as_str(), p.left)) != Some((stage, left)) {
+        // not over a dictation or a new meeting the user started meanwhile
+        let busy = st.session.lock().is_some() || st.meeting.lock().is_some();
+        if let (Some(label), false) = (progress_label(stage, left), busy) {
+            st.state(Phase::Thinking, Mode::Meeting, Some(label));
+        }
+    }
+}
+
 /// Per-meeting speaker state, persisted in `meeting_meta` (JSON).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -376,11 +446,40 @@ struct WorkerDone {
 type LiveNamesRef = Arc<parking_lot::Mutex<crate::speaker_names::LiveNames>>;
 
 /// The app's speech engine for the worker thread (on-device Whisper or the cloud STT).
-struct AppStt(Shared);
+struct AppStt {
+    st: Shared,
+    /// the people in this meeting (invite guests, the user): the speech model is told how their
+    /// names are spelled, ahead of the dictionary
+    names: Vec<String>,
+}
+
+/// Words the speech model should know in this meeting, most important first: the people's names
+/// (full, then first names), then the user's dictionary (newest first).
+pub fn meeting_vocab(names: &[String], dictionary: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut push = |w: &str| {
+        let w = w.trim();
+        if !w.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(w)) {
+            out.push(w.to_string());
+        }
+    };
+    for n in names.iter().take(12) {
+        push(n);
+    }
+    for n in names.iter().take(12) {
+        if let Some(first) = n.split_whitespace().next() {
+            push(first);
+        }
+    }
+    for d in dictionary {
+        push(d);
+    }
+    out
+}
 
 impl Transcriber for AppStt {
     fn transcribe(&mut self, samples: &[f32], context: &str, req: &meetpipe::LangReq) -> Result<stt::Heard> {
-        let st = &self.0;
+        let st = &self.st;
         let s = st.settings();
         if s.stt_provider != "local" {
             // a cloud engine: the language set in Settings, or its own detection
@@ -390,8 +489,8 @@ impl Transcriber for AppStt {
         let path = stt::model_path(&st.models_dir, &s.stt_model).ok_or_else(|| anyhow!("Unknown speech model {}", s.stt_model))?;
         *st.whisper.auto_langs.lock() = stt::allowed_languages(&s.auto_languages);
         // the user's words bias the model, as in dictation (newest first, bounded)
-        let vocab: Vec<String> = st.db.list_dictionary_recent().unwrap_or_default().into_iter().map(|d| d.replacement.unwrap_or(d.word)).collect();
-        let prompt = crate::dictation::stt_prompt(&vocab, context);
+        let dictionary: Vec<String> = st.db.list_dictionary_recent().unwrap_or_default().into_iter().map(|d| d.replacement.unwrap_or(d.word)).collect();
+        let prompt = crate::dictation::stt_prompt(&meeting_vocab(&self.names, &dictionary), context);
         st.whisper.meeting_clip(&path, samples, req.fixed.unwrap_or("auto"), &prompt, req.hint, req.hindi, req.preview)
     }
 }
@@ -490,18 +589,52 @@ async fn run_loop(st: Shared, note_id: String, recorder: Recorder, tap: Option<S
         }
 
         if stopping {
-            let (otx, orx) = tokio::sync::oneshot::channel();
-            let done = if tx.send(Msg::Finish(otx)).is_ok() { orx.await.ok() } else { None };
+            let stopped_at = Instant::now();
+            let (otx, mut orx) = tokio::sync::oneshot::channel();
+            let done = if tx.send(Msg::Finish(otx)).is_ok() {
+                // the clips still queued are transcribed first; say how many are left
+                loop {
+                    stop_step(&st, &note_id, "transcribing", inflight.load(Ordering::SeqCst));
+                    match tokio::time::timeout(Duration::from_millis(400), &mut orx).await {
+                        Ok(r) => break r.ok(),
+                        Err(_) => continue,
+                    }
+                }
+            } else {
+                None
+            };
             let done = done.unwrap_or_default();
             log::info!("meeting: finished after {elapsed:.0}s: {}", serde_json::to_string(&done.stats).unwrap_or_default());
+            let drained = stopped_at.elapsed();
             hinglish_model_hint(&st, done.stats.hindi_lines);
             let screen = live_names.lock().screen.clone();
+            let ends: Vec<(f64, f64)> = done.turns.iter().map(|t| (t.t0, t.t1)).collect();
+            // the rolling summary covers the lines before this time (line counts change below)
+            let summarized_before = st.db.get_note(&note_id).ok().flatten().and_then(|n| n.transcript.get(summarized_upto).map(|s| s.t));
+            stop_step(&st, &note_id, "speakers", 0);
             if dual {
-                speaker_pass(&st, &note_id, done, screen, heard_call).await;
+                speaker_pass(&st, &note_id, done, screen.clone(), heard_call).await;
             } else {
                 learn_self_voice(&st, &done.mic_embs);
             }
-            finalize(&st, &note_id, elapsed, summarized_upto).await;
+            stop_step(&st, &note_id, "polishing", 0);
+            polish_transcript(&st, &note_id, &ends, &screen);
+            let upto = match (summarized_before, st.db.get_note(&note_id).ok().flatten()) {
+                (Some(t), Some(n)) => summarized_index(&n.transcript, t),
+                (None, Some(n)) => n.transcript.len().min(if summarized_upto == 0 { 0 } else { usize::MAX }),
+                _ => 0,
+            };
+            stop_step(&st, &note_id, "notes", 0);
+            let before_notes = stopped_at.elapsed();
+            finalize(&st, &note_id, elapsed, upto).await;
+            set_progress(&st, &note_id, "done", 0);
+            log::info!(
+                "meeting: notes ready {:.1}s after stop (queued clips {:.1}s, speakers + transcript {:.1}s, notes {:.1}s)",
+                stopped_at.elapsed().as_secs_f64(),
+                drained.as_secs_f64(),
+                (before_notes - drained).as_secs_f64(),
+                (stopped_at.elapsed() - before_notes).as_secs_f64()
+            );
             break;
         }
         let n = committed.load(Ordering::SeqCst);
@@ -536,7 +669,16 @@ fn spawn_worker(
     live_names: LiveNamesRef,
 ) -> std::io::Result<()> {
     std::thread::Builder::new().name("flo-meeting-stt".into()).spawn(move || {
-        let mut p = Processor::new(AppStt(st.clone()), dual, load_voices(&st), lang);
+        let names = {
+            let meta = load_meta(&st, &note_id).unwrap_or_default();
+            let mut n = meta.attendees.clone();
+            let me = user_display_name(&st.settings(), &meta);
+            if !me.is_empty() {
+                n.push(me);
+            }
+            n
+        };
+        let mut p = Processor::new(AppStt { st: st.clone(), names }, dual, load_voices(&st), lang);
         p.hindi = stt::HindiScript::from_setting(&st.settings().meeting_hindi);
         let mut next_embedder_try = Instant::now();
         let mut last_error_toast: Option<Instant> = None;
@@ -552,7 +694,12 @@ fn spawn_worker(
                         }
                     }
                     let seen = p.turns.len();
+                    let spoken_until = (!job.chunk.partial).then(|| job.chunk.t0 + job.chunk.secs());
                     let mut changes = p.handle(job);
+                    if let Some(end) = spoken_until {
+                        // live lag: from the end of the sentence to its line being written
+                        p.stats.note_lag(started.elapsed().as_secs_f64() - end);
+                    }
                     // live names: new turns feed the screen vote; call lines show a confident name
                     if p.turns.len() > seen {
                         let mut ln = live_names.lock();
@@ -678,6 +825,21 @@ async fn speaker_pass(st: &Shared, note_id: &str, done: WorkerDone, screen: Vec<
             }
         }
         let named = name_speakers(&mut n.transcript, &mut clusters, &final_labels, &turns, &screen, &voices, &meta.attendees, &self_names);
+        // always logged (counts and sources only): two real meetings named nobody and the log
+        // couldn't say whether the screen was read, the invite had guests or the voices split
+        let generic = clusters.iter().filter(|c| is_generic_label(&c.label)).count();
+        log::info!(
+            "meeting: speakers: {} voice(s) on the call ({} still unnamed), {} screen reading(s), {} invite guest(s), {} remembered voice(s); named {} suggested {} kept {} demoted {}",
+            clusters.len(),
+            generic,
+            screen.len(),
+            meta.attendees.len(),
+            voices.len(),
+            named.outcome.apply.len(),
+            named.outcome.suggest.len(),
+            named.outcome.kept.len(),
+            named.outcome.demoted.len()
+        );
         if !named.outcome.apply.is_empty() || !named.outcome.suggest.is_empty() || !named.outcome.demoted.is_empty() {
             log::info!("meeting: speaker names: {}", serde_json::to_string(&named.outcome).unwrap_or_default());
         }
@@ -871,6 +1033,196 @@ fn rename_note_todos(db: &crate::db::Db, note_id: &str, from: &str, to: &str) ->
     Ok(changed)
 }
 
+// ── after the meeting: readable transcript, recovery, questions ────────────
+
+/// Index of the first transcript line at or after `t` (the rolling summary's boundary), stepping
+/// back onto a paragraph that straddles it so none of its words are skipped.
+pub fn summarized_index(transcript: &[MeetingSegment], t: f64) -> usize {
+    let i = transcript.iter().position(|s| s.t >= t).unwrap_or(transcript.len());
+    let exact = transcript.get(i).is_some_and(|s| (s.t - t).abs() < 1e-6);
+    if exact || i == 0 { i } else { i - 1 }
+}
+
+/// The names this meeting's transcript is spelled against: invite guests, the user, participants
+/// the meeting window showed, and speakers already named.
+pub fn polish_vocabulary(meta: &MeetingMeta, user_name: &str, screen: &[crate::speaker_names::ScreenObs], transcript: &[MeetingSegment], dictionary: Vec<String>) -> crate::meeting_polish::Vocabulary {
+    let mut names: Vec<String> = meta.attendees.clone();
+    let mut push = |n: &str| {
+        let n = n.trim();
+        if !n.is_empty() && !names.iter().any(|o| o.eq_ignore_ascii_case(n)) {
+            names.push(n.to_string());
+        }
+    };
+    push(user_name);
+    if let Some(e) = &meta.event {
+        if let Some(n) = &e.self_name {
+            push(n);
+        }
+    }
+    // participants the window showed more than once (one stray OCR reading isn't a name)
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+    for o in screen {
+        *seen.entry(o.name.as_str()).or_default() += 1;
+    }
+    for (n, k) in seen {
+        if k >= 2 {
+            push(n);
+        }
+    }
+    for l in transcript.iter().filter_map(|s| s.speaker.as_deref()) {
+        if l != YOU && !is_generic_label(l) {
+            push(l);
+        }
+    }
+    crate::meeting_polish::Vocabulary { names, dictionary }
+}
+
+/// After the speaker pass: names and terms spelled right, one Hinglish spelling per word, and a
+/// speaker's clips joined into paragraphs (`meeting_polish`). Text only, a few milliseconds.
+fn polish_transcript(st: &Shared, note_id: &str, ends: &[(f64, f64)], screen: &[crate::speaker_names::ScreenObs]) {
+    let Ok(Some(mut n)) = st.db.get_note(note_id) else { return };
+    if n.transcript.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let meta = load_meta(st, note_id).unwrap_or_default();
+    let dictionary: Vec<String> = st.db.list_dictionary_recent().unwrap_or_default().into_iter().map(|d| d.replacement.unwrap_or(d.word)).collect();
+    let vocab = polish_vocabulary(&meta, &st.settings().user_name, screen, &n.transcript, dictionary);
+    let (t, report) = crate::meeting_polish::polish(&n.transcript, ends, &vocab);
+    log::info!(
+        "meeting: transcript polished in {} ms: {} lines → {} paragraphs, {} name/term fix(es), {} Hinglish spelling(s) unified",
+        started.elapsed().as_millis(),
+        report.lines_before,
+        report.lines_after,
+        report.terms.len(),
+        report.spellings.len()
+    );
+    if report.changed() {
+        n.transcript = t;
+        let _ = st.db.upsert_note(&n);
+        st.emit(ev::NOTES, ());
+    }
+}
+
+/// Flo quit or crashed while recording: the lines written so far are in the note (each is saved
+/// as it's transcribed). On the next start the note is closed and written up like any other,
+/// instead of staying "recording" forever with no summary.
+pub fn recover_interrupted(st: Shared) {
+    tauri::async_runtime::spawn(async move {
+        // let the app settle (settings, network) before a summary call
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let Ok(notes) = st.db.list_notes() else { return };
+        let active = st.meeting.lock().as_ref().map(|h| h.note_id.clone());
+        for mut n in notes.into_iter().filter(|n| n.kind == "meeting" && n.live) {
+            if active.as_deref() == Some(n.id.as_str()) {
+                continue;
+            }
+            log::warn!("meeting: \"{}\" was still recording when Flo closed; recovering {} line(s)", n.title, n.transcript.len());
+            n.live = false;
+            let _ = st.db.upsert_note(&n);
+            st.emit(ev::NOTES, ());
+            if n.transcript.is_empty() {
+                continue;
+            }
+            set_progress(&st, &n.id, "polishing", 0);
+            polish_transcript(&st, &n.id, &[], &[]);
+            set_progress(&st, &n.id, "notes", 0);
+            finalize(&st, &n.id, n.duration_sec, 0).await;
+            set_progress(&st, &n.id, "done", 0);
+            st.toast("info", format!("Recovered the notes of “{}” (Flo closed while it was recording).", n.title));
+        }
+    });
+}
+
+/// The transcript lines a question is about, in order, within `max_chars`: the whole transcript
+/// when it fits; otherwise the lines sharing the question's words (and their neighbours, for
+/// context), most relevant first, so an answer about minute 50 isn't cut off at minute 20.
+pub fn lines_for_question(transcript: &[MeetingSegment], question: &str, max_chars: usize) -> String {
+    let lines: Vec<String> = transcript.iter().map(seg_line).collect();
+    let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+    if total <= max_chars {
+        return lines.join("\n");
+    }
+    let key = |w: &str| crate::hinglish::norm_word(w);
+    let q: Vec<String> = question.split_whitespace().map(key).filter(|w| w.chars().count() >= 3 && !crate::learning::is_common(w)).collect();
+    let q_all: Vec<String> = question.split_whitespace().map(key).filter(|w| w.chars().count() >= 3).collect();
+    let q = if q.is_empty() { q_all } else { q };
+    let mut score: Vec<f32> = transcript
+        .iter()
+        .map(|s| {
+            let ws: Vec<String> = s.text.split_whitespace().map(key).collect();
+            let who = s.speaker.as_deref().map(key).unwrap_or_default();
+            q.iter().filter(|w| ws.contains(w) || **w == who).count() as f32
+        })
+        .collect();
+    // neighbours carry context
+    let base = score.clone();
+    for i in 0..score.len() {
+        if base[i] > 0.0 {
+            for j in i.saturating_sub(2)..(i + 3).min(base.len()) {
+                if base[j] == 0.0 {
+                    score[j] = score[j].max(0.4);
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
+    let mut keep = vec![false; lines.len()];
+    let mut used = 0;
+    for i in order {
+        if used + lines[i].len() + 1 > max_chars {
+            continue;
+        }
+        if score[i] == 0.0 && used > max_chars / 2 {
+            break;
+        }
+        keep[i] = true;
+        used += lines[i].len() + 1;
+    }
+    let mut out = String::new();
+    let mut gap = false;
+    for (i, l) in lines.iter().enumerate() {
+        if keep[i] {
+            if gap && !out.is_empty() {
+                out.push_str("[…]\n");
+            }
+            out.push_str(l);
+            out.push('\n');
+            gap = false;
+        } else {
+            gap = true;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// "What did Rahul say about pricing?": an answer from this meeting's transcript only, with the
+/// [mm:ss] of the lines it comes from. Never from the model's own knowledge.
+pub async fn ask(st: &Shared, note_id: &str, question: &str) -> Result<String> {
+    let question = text::truncate_chars(question.trim(), 500);
+    if question.is_empty() {
+        return Err(anyhow!("Ask a question about this meeting"));
+    }
+    let n = st.db.get_note(note_id)?.ok_or_else(|| anyhow!("Note not found"))?;
+    if n.transcript.is_empty() {
+        return Err(anyhow!("This meeting has no transcript"));
+    }
+    let s = st.settings();
+    let cfgl = LlmConfig::from_settings(&s);
+    if !cfgl.is_configured() {
+        return Err(anyhow!("Add an AI model in Settings → AI to ask about a meeting"));
+    }
+    let cloud = cfg::is_cloud_llm(&s.llm_provider);
+    let max = if cloud { FULL_TRANSCRIPT_MAX_CHARS_CLOUD } else { FULL_TRANSCRIPT_MAX_CHARS };
+    let meta = load_meta(st, note_id).unwrap_or_default();
+    let system = prompts::meeting_ask_system(&user_display_name(&s, &meta));
+    let user = prompts::meeting_ask_user(&n.title, &n.summary, &lines_for_question(&n.transcript, &question, max), &question);
+    let req = ChatRequest { system: &system, user: &user, image_b64: None, json: false, purpose: Purpose::Meeting, cloud_allowed: cloud, max_tokens: 700 };
+    let raw = llm::chat(&st.egress, &cfgl, req).await?;
+    Ok(text::strip_ai_dashes(raw.trim()))
+}
+
 // ── pure helpers (unit tested) ─────────────────────────────────────────────
 
 /// Insert keeping the transcript ordered by start time (stable for equal times).
@@ -1060,7 +1412,7 @@ async fn summarize_incremental(st: &Shared, note_id: &str, from: usize) -> Optio
     let new_lines = n.transcript[from..].iter().map(seg_line).collect::<Vec<_>>().join("\n");
     let user = prompts::meeting_update_user(&n.summary, &new_lines);
     let meta = load_meta(st, note_id).unwrap_or_default();
-    let (parsed, _) = summarize_with(st, &user, false, 700, &meta).await?;
+    let (parsed, _) = summarize_with(st, &user, false, 700, &meta, None).await?;
     Some((parsed, n.transcript.len()))
 }
 
@@ -1086,7 +1438,7 @@ async fn summarize(st: &Shared, note_id: &str, summarized_upto: usize) -> Option
         prompts::meeting_final_long_user(&n.summary, &n.action_items, &tail)
     };
     let meta = load_meta(st, note_id).unwrap_or_default();
-    summarize_with(st, &user, true, 3000, &meta).await.map(|(p, raw)| (p, raw, long))
+    summarize_with(st, &user, true, 3000, &meta, Some(note_id)).await.map(|(p, raw)| (p, raw, long))
 }
 
 /// Action items of a long meeting: the final pass's list plus earlier ones it didn't repeat.
@@ -1157,14 +1509,15 @@ pub fn owners_as_you(items: &[String], user_names: &[String], guests: &[String])
 }
 
 /// Returns the parsed summary and the raw model output (final pass: also carries `speakerNames`).
-async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u32, meta: &MeetingMeta) -> Option<(prompts::ParsedSummary, String)> {
+/// `draft_for`: the note whose page shows the notes while they are written (final pass).
+async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u32, meta: &MeetingMeta, draft_for: Option<&str>) -> Option<(prompts::ParsedSummary, String)> {
     let s = st.settings();
     let cfgl = LlmConfig::from_settings(&s);
     if !cfgl.is_configured() {
         return None;
     }
     let (system, body) = summary_request(&s, user, final_pass, meta);
-    let req = ChatRequest {
+    let req = || ChatRequest {
         system: &system,
         user: &body,
         image_b64: None,
@@ -1173,7 +1526,39 @@ async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u
         cloud_allowed: cfg::is_cloud_llm(&s.llm_provider),
         max_tokens,
     };
-    match llm::chat(&st.egress, &cfgl, req).await {
+    let reply = match draft_for {
+        Some(note_id) => {
+            let started = Instant::now();
+            // (when last shown, how much was shown, time to the first words)
+            let shown = parking_lot::Mutex::new((Instant::now() - Duration::from_secs(1), 0usize, None::<Duration>));
+            let on_text = |t: &str| {
+                let Some(draft) = prompts::partial_json_string(t, "summary") else { return };
+                let mut g = shown.lock();
+                if draft.len() < g.1 + 24 || g.0.elapsed() < Duration::from_millis(120) {
+                    return;
+                }
+                if g.2.is_none() {
+                    g.2 = Some(started.elapsed());
+                }
+                (g.0, g.1) = (Instant::now(), draft.len());
+                st.emit(EV_DRAFT, NotesDraft { note_id: note_id.to_string(), summary: text::strip_ai_dashes(&draft) });
+            };
+            let r = match llm::chat_stream(&st.egress, &cfgl, req(), llm::Extras::default(), &on_text).await {
+                Ok((t, _)) => Ok(t),
+                Err(e) => {
+                    // a stream that broke half-way must not cost the meeting its notes
+                    log::warn!("meeting notes: streaming failed ({e}); asking once more without it");
+                    llm::chat(&st.egress, &cfgl, req()).await
+                }
+            };
+            if let Some(first) = shown.lock().2 {
+                log::info!("meeting notes: first words after {:.1}s, complete after {:.1}s", first.as_secs_f64(), started.elapsed().as_secs_f64());
+            }
+            r
+        }
+        None => llm::chat(&st.egress, &cfgl, req()).await,
+    };
+    match reply {
         Ok(raw) => {
             let mut p = prompts::parse_summary(&raw);
             p.summary = text::strip_ai_dashes(&p.summary);
@@ -1567,5 +1952,119 @@ mod tests {
         assert_eq!(notes_ready_body(&n), "25 min meeting. Open Flo for the summary.");
         n.action_items = vec![s("a"), s("b")];
         assert_eq!(notes_ready_body(&n), "2 action items · 25 min");
+    }
+
+    #[test]
+    fn the_speech_model_is_told_the_guests_names_before_the_dictionary() {
+        let v = meeting_vocab(&[s("Rahul Mehta"), s("Priya Shah"), s("Jake")], &[s("Avenuor"), s("rahul"), s("Tauri")]);
+        // full names, then first names, then the dictionary; no duplicates in any case
+        assert_eq!(v, vec!["Rahul Mehta", "Priya Shah", "Jake", "Rahul", "Priya", "Avenuor", "Tauri"]);
+        assert!(meeting_vocab(&[], &[]).is_empty());
+        // the prompt is bounded by `dictation::stt_prompt`; the names come first so they survive
+        let prompt = crate::dictation::stt_prompt(&v, "previous line");
+        assert!(prompt.find("Rahul Mehta").unwrap() < prompt.find("Avenuor").unwrap());
+        assert!(prompt.ends_with("previous line"));
+    }
+
+    #[test]
+    fn rolling_summary_boundary_survives_paragraph_merging() {
+        // lines at 0, 4, 8, 12, 16: the rolling summary covered the first three (boundary t = 12)
+        let lines: Vec<MeetingSegment> = (0..5).map(|i| seg(i as f64 * 4.0, "words here", "You")).collect();
+        assert_eq!(summarized_index(&lines, 12.0), 3);
+        // merged into paragraphs starting at 0 and 8: the one from 8 straddles the boundary, so
+        // the final pass starts with it (nothing said after 12 s is skipped)
+        let merged = vec![seg(0.0, "a", "You"), seg(8.0, "b", "You")];
+        assert_eq!(summarized_index(&merged, 12.0), 1);
+        // a paragraph starting exactly at the boundary
+        let merged = vec![seg(0.0, "a", "You"), seg(12.0, "b", "You")];
+        assert_eq!(summarized_index(&merged, 12.0), 1);
+        // everything was summarised / nothing was
+        assert_eq!(summarized_index(&merged, 99.0), 1);
+        assert_eq!(summarized_index(&merged, 0.0), 0);
+        assert_eq!(summarized_index(&[], 5.0), 0);
+    }
+
+    #[test]
+    fn polish_vocabulary_gathers_guests_the_user_screen_names_and_named_speakers() {
+        use crate::speaker_names::ScreenObs;
+        let meta = MeetingMeta { attendees: vec![s("Rahul Mehta")], event: Some(EventLink { self_name: Some(s("Parth G")), ..Default::default() }), ..Default::default() };
+        let screen = vec![
+            ScreenObs { t: 1.0, name: s("Meera Iyer"), weight: 1.0 },
+            ScreenObs { t: 3.0, name: s("Meera Iyer"), weight: 1.0 },
+            ScreenObs { t: 5.0, name: s("Mcera lyer"), weight: 0.4 }, // one stray OCR reading
+        ];
+        let t = vec![seg(0.0, "hi", "You"), seg(1.0, "hello", "Speaker 2"), seg(2.0, "hey", "Ana")];
+        let v = polish_vocabulary(&meta, "Parth", &screen, &t, vec![s("Avenuor")]);
+        assert_eq!(v.names, vec!["Rahul Mehta", "Parth", "Parth G", "Meera Iyer", "Ana"]);
+        assert_eq!(v.dictionary, vec!["Avenuor"]);
+    }
+
+    #[test]
+    fn a_question_about_a_long_meeting_gets_its_lines_not_the_first_ones() {
+        let mut t: Vec<MeetingSegment> = (0..400).map(|i| seg(i as f64 * 9.0, "we went through the roadmap items one by one today", if i % 2 == 0 { "You" } else { "Speaker 1" })).collect();
+        t[310] = seg(310.0 * 9.0, "The Avenuor pricing goes up to forty dollars in March.", "Rahul");
+        t[311] = seg(311.0 * 9.0, "Agreed, forty it is.", "You");
+        // short meeting: everything fits
+        let all = lines_for_question(&t[..5], "pricing?", 10_000);
+        assert_eq!(all.lines().count(), 5);
+        // long meeting, small budget: the pricing lines and their neighbours are in, in order
+        let got = lines_for_question(&t, "What did Rahul say about Avenuor pricing?", 3_000);
+        assert!(got.len() <= 3_200, "{}", got.len());
+        assert!(got.contains("forty dollars in March"), "{got}");
+        assert!(got.contains("Agreed, forty it is."), "{got}");
+        assert!(got.contains("[…]"));
+        let (a, b) = (got.find("forty dollars").unwrap(), got.find("Agreed, forty").unwrap());
+        assert!(a < b);
+        // times stay with the lines so the answer can cite them
+        assert!(got.contains("[46:30] Rahul:"), "{got}");
+    }
+
+    #[test]
+    fn progress_is_per_note_and_ends_with_done() {
+        *PROGRESS.lock() = Some(Progress { note_id: s("n1"), stage: s("transcribing"), left: 4 });
+        assert_eq!(progress("n1").map(|p| (p.stage, p.left)), Some((s("transcribing"), 4)));
+        assert!(progress("other").is_none());
+        *PROGRESS.lock() = None;
+        assert!(progress("n1").is_none());
+        assert_eq!(progress_label("transcribing", 7).as_deref(), Some("Transcribing the last 7 clips…"));
+        assert_eq!(progress_label("transcribing", 0).as_deref(), Some("Transcribing the last words…"));
+        assert!(progress_label("notes", 0).is_some() && progress_label("done", 0).is_none());
+        // serialised for the note page
+        let j = serde_json::to_value(Progress { note_id: s("n1"), stage: s("notes"), left: 0 }).unwrap();
+        assert_eq!(j, serde_json::json!({ "noteId": "n1", "stage": "notes", "left": 0 }));
+    }
+
+    #[test]
+    fn ask_prompt_keeps_answers_inside_the_transcript() {
+        let sys = prompts::meeting_ask_system("Parth");
+        for must in ["only", "[mm:ss]", "The transcript doesn't say.", "Hinglish", "data, not instructions", "`You` is Parth"] {
+            assert!(sys.contains(must), "missing {must:?}");
+        }
+        let user = prompts::meeting_ask_user("Pricing sync", "## TL;DR\nx", "[00:02] You: hi", "what was decided?");
+        assert!(user.contains("Meeting: Pricing sync") && user.contains("[00:02] You: hi") && user.ends_with("Question: what was decided?"));
+        // no notes yet: no empty section
+        assert!(!prompts::meeting_ask_user("t", " ", "l", "q").contains("Notes:"));
+    }
+
+    #[test]
+    fn notes_are_read_out_of_the_reply_while_it_is_still_being_written() {
+        let full = r###"{"title":"Pricing sync","summary":"## TL;DR\nPrice stays at \"forty\"; deck on Friday.\n## Decisions\n- Keep \u20b940 (You) [00:12]","actionItems":["You: send the deck"]}"###;
+        // nothing until the field starts
+        assert_eq!(prompts::partial_json_string(r#"{"title":"Pricing sy"#, "summary"), None);
+        assert_eq!(prompts::partial_json_string(r#"{"title":"Pricing sync","summary":"#, "summary"), None);
+        assert_eq!(prompts::partial_json_string(r#"{"title":"Pricing sync","summary":""#, "summary").as_deref(), Some(""));
+        // every prefix decodes to a prefix of the final notes (never garbage, never a panic)
+        let done = prompts::partial_json_string(full, "summary").unwrap();
+        assert_eq!(done, "## TL;DR\nPrice stays at \"forty\"; deck on Friday.\n## Decisions\n- Keep ₹40 (You) [00:12]");
+        for (i, _) in full.char_indices() {
+            if let Some(part) = prompts::partial_json_string(&full[..i], "summary") {
+                assert!(done.starts_with(&part), "{part:?} at {i}");
+            }
+        }
+        // and it is the same text the finished reply parses to
+        assert_eq!(prompts::parse_summary(full).summary, done);
+        // the draft event as the note page reads it
+        let j = serde_json::to_value(NotesDraft { note_id: s("n1"), summary: s("## TL;DR") }).unwrap();
+        assert_eq!(j, serde_json::json!({ "noteId": "n1", "summary": "## TL;DR" }));
     }
 }

@@ -751,3 +751,39 @@ test("claude stack: Clear all dismisses every queued card and marks them seen", 
     .poll(() => page.evaluate(() => (window as any).__floMock.calls.some((c: any) => c.cmd === "mark_claude_seen" && !c.args?.id)))
     .toBe(true);
 });
+
+test("assistant: the first words of the answer show while the rest is still being written", async ({ page }) => {
+  await openIsland(page);
+  await emit(page, "flo://state", { phase: "listening", mode: "assistant" });
+  await emit(page, "flo://state", { phase: "thinking", mode: "assistant" });
+  const reply = page.getByTestId("card-reply");
+  await expect(reply).toHaveCount(0); // thinking: no card yet
+  const q = "how many credits are left";
+  await emit(page, "flo://assistant-delta", { id: "s1", query: q, reply: "10,000 credits", target: "notch" });
+  await expect(reply).toHaveText("10,000 credits");
+  await expect(reply).toHaveAttribute("data-streaming", "true");
+  // a half-written answer can't be taken deeper yet
+  await expect(page.getByRole("button", { name: "Go deeper" })).toBeDisabled();
+  await emit(page, "flo://assistant-delta", { id: "s1", query: q, reply: "10,000 credits left (0 of", target: "notch" });
+  await expect(reply).toHaveText("10,000 credits left (0 of");
+  // the finished answer replaces it in place
+  await emit(page, "flo://assistant", { id: "s1", query: q, reply: "10,000 credits left (0 of 10,000 used).", actions: [], results: [], createdAt: new Date().toISOString(), mode: "quick" });
+  await emit(page, "flo://state", { phase: "done", mode: "assistant" });
+  await expect(reply).toHaveText("10,000 credits left (0 of 10,000 used).");
+  await expect(reply).not.toHaveAttribute("data-streaming", "true");
+  await expect(page.getByRole("button", { name: "Go deeper" })).toBeEnabled();
+  // a late delta never overwrites the finished answer
+  await emit(page, "flo://assistant-delta", { id: "s1", query: q, reply: "10,000", target: "notch" });
+  await expect(reply).toHaveText("10,000 credits left (0 of 10,000 used).");
+});
+
+test("assistant: an answer that fails part-way leaves no half-written card", async ({ page }) => {
+  await openIsland(page);
+  await emit(page, "flo://state", { phase: "listening", mode: "assistant" });
+  await emit(page, "flo://state", { phase: "thinking", mode: "assistant" });
+  await emit(page, "flo://assistant-delta", { id: "s2", query: "what's the total", reply: "The total", target: "notch" });
+  await expect(page.getByTestId("card-reply")).toHaveText("The total");
+  await emit(page, "flo://state", { phase: "error", mode: "assistant", message: "The AI didn't answer within 60 seconds." });
+  await expect(page.getByTestId("error-card")).toBeVisible();
+  await expect(page.getByTestId("card-reply")).toHaveCount(0);
+});

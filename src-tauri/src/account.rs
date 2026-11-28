@@ -10,7 +10,81 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 const TOKEN: &str = "account-token";
-static PENDING_STATE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+// ── the browser sign-in this app started (PKCE, bound to this device) ────────────────────────
+//
+// "Continue with Google" opens {account}/app/connect?state=…&challenge=…, where challenge is
+// base64url(sha256(verifier)). The verifier never leaves this computer; the website stores the
+// challenge with the one-time code and only swaps the code for a session when the verifier comes
+// with it. So a `flo://auth?code=…` link (or a pasted code) someone else made can't sign this
+// Flo in to their account: without a sign-in started here there is no verifier, and with one,
+// their code was issued for another challenge.
+// The pending sign-in is kept in the app's data folder (owner-only file) so a link that STARTS
+// Flo (it wasn't running when the browser came back) still finishes the sign-in begun here.
+
+/// A browser sign-in started here and not finished yet.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PendingSignIn {
+    pub state: String,
+    pub verifier: String,
+    /// unix seconds
+    pub started: u64,
+}
+
+/// How long a started sign-in may take in the browser (the one-time code itself lives 5 minutes).
+pub const PENDING_TTL_SECS: u64 = 20 * 60;
+const PENDING_FILE: &str = "signin-pending.json";
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn pending_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(PENDING_FILE)
+}
+
+/// Start a sign-in: new state + verifier, saved owner-only. Returns it (the caller opens the browser).
+pub fn begin_pending(data_dir: &std::path::Path, now: u64) -> Result<PendingSignIn> {
+    let p = PendingSignIn { state: uuid::Uuid::new_v4().simple().to_string(), verifier: crate::slack::new_verifier(), started: now };
+    std::fs::create_dir_all(data_dir)?;
+    settings::write_private(&pending_path(data_dir), serde_json::to_string(&p)?.as_bytes())?;
+    Ok(p)
+}
+
+/// The sign-in started here, if it is still fresh. An expired or unreadable one is deleted.
+pub fn load_pending(data_dir: &std::path::Path, now: u64) -> Option<PendingSignIn> {
+    let path = pending_path(data_dir);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let p: Option<PendingSignIn> = serde_json::from_str(&raw).ok();
+    match p {
+        Some(p) if !p.state.is_empty() && !p.verifier.is_empty() && now >= p.started && now - p.started <= PENDING_TTL_SECS => Some(p),
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+pub fn clear_pending(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(pending_path(data_dir));
+}
+
+pub const NO_PENDING: &str = "This sign-in wasn't started in Flo on this computer. Click Continue with Google in Flo and finish in the browser it opens.";
+pub const OTHER_ATTEMPT: &str = "This sign-in link is from another attempt. Start again from Flo.";
+
+/// May this code be exchanged, and with which verifier?
+/// * nothing pending here → never (someone else's link or code);
+/// * a link (`from_link`) must carry the state of the sign-in started here;
+/// * a pasted code has no state: it is bound by the verifier alone (the website checks it).
+pub fn pending_for(pending: Option<&PendingSignIn>, got_state: Option<&str>, from_link: bool) -> std::result::Result<PendingSignIn, &'static str> {
+    let Some(p) = pending else { return Err(NO_PENDING) };
+    match got_state {
+        Some(got) if link_answers_pending(Some(&p.state), Some(got)) => Ok(p.clone()),
+        Some(_) => Err(OTHER_ATTEMPT),
+        None if from_link => Err(OTHER_ATTEMPT),
+        None => Ok(p.clone()),
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,26 +242,29 @@ pub async fn login(st: &Shared, email: &str, password: &str) -> Result<AccountUs
 
 /// Start "Continue with Google": open the website, which hands back a one-time code.
 pub fn google_start(st: &Shared) -> Result<String> {
-    let state = uuid::Uuid::new_v4().simple().to_string();
-    *PENDING_STATE.lock() = Some(state.clone());
-    tauri_plugin_opener::open_url(format!("{}/app/connect?state={state}", base(st)), None::<&str>)?;
-    Ok(state)
+    let p = begin_pending(&st.data_dir, now_secs())?;
+    tauri_plugin_opener::open_url(connect_url(&base(st), &p), None::<&str>)?;
+    Ok(p.state)
 }
 
-pub async fn exchange(st: &Shared, code: &str, state: Option<&str>) -> Result<AccountUser> {
-    if let (Some(got), Some(want)) = (state, PENDING_STATE.lock().clone()) {
-        if got != want {
-            bail!("This sign-in link is from another attempt. Start again from Flo.");
-        }
-    }
-    let state = state.map(String::from).or_else(|| PENDING_STATE.lock().clone()).unwrap_or_default();
-    let (c, v) = call(st, "POST", "/api/app/exchange", Some(json!({ "code": code.trim(), "state": state })), None).await?;
+/// The page the browser opens: the state and the S256 challenge, never the verifier.
+pub fn connect_url(base: &str, p: &PendingSignIn) -> String {
+    format!("{base}/app/connect?state={}&challenge={}", p.state, crate::slack::challenge_of(&p.verifier))
+}
+
+/// Swap a one-time code for a session. Only for a sign-in started here: the verifier goes with it.
+/// `from_link`: the code came in a `flo://auth` link (which must carry our state), not typed in.
+pub async fn exchange(st: &Shared, code: &str, state: Option<&str>, from_link: bool) -> Result<AccountUser> {
+    let pending = load_pending(&st.data_dir, now_secs());
+    let p = pending_for(pending.as_ref(), state.filter(|s| !s.is_empty()), from_link).map_err(|why| anyhow!(why))?;
+    let (c, v) = call(st, "POST", "/api/app/exchange", Some(json!({ "code": code.trim(), "state": p.state, "verifier": p.verifier })), None).await?;
     if c != 200 {
+        // the pending sign-in stays: a mistyped code can be typed again
         bail!("{}", v["error"].as_str().unwrap_or("That code expired. Try again."));
     }
     let token = v["token"].as_str().ok_or_else(|| anyhow!("bad response"))?;
     let user = parse_user(&v["user"]).ok_or_else(|| anyhow!("bad response"))?;
-    *PENDING_STATE.lock() = None;
+    clear_pending(&st.data_dir);
     remember(st, token, &user)?;
     Ok(user)
 }
@@ -216,10 +293,24 @@ pub fn parse_deep_link(url: &str) -> Option<(String, Option<String>)> {
     (!code.is_empty()).then_some((code, state))
 }
 
+/// Does the link carry the state of the sign-in this app started? Compared without an early exit.
+pub fn link_answers_pending(pending: Option<&str>, got: Option<&str>) -> bool {
+    match (pending, got) {
+        (Some(want), Some(got)) if !want.is_empty() && want.len() == got.len() => want.bytes().zip(got.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0,
+        _ => false,
+    }
+}
+
 pub fn handle_deep_link(st: Shared, url: String) {
     let Some((code, state)) = parse_deep_link(&url) else { return };
+    // decided before anything goes to the network: no sign-in started here, no exchange
+    if let Err(why) = pending_for(load_pending(&st.data_dir, now_secs()).as_ref(), state.as_deref(), true) {
+        log::warn!("sign-in link ignored: it doesn't answer a sign-in started in this app");
+        st.toast("error", why);
+        return;
+    }
     tauri::async_runtime::spawn(async move {
-        match exchange(&st, &code, state.as_deref()).await {
+        match exchange(&st, &code, state.as_deref(), true).await {
             Ok(_) => crate::show_dashboard(&st.app, None),
             Err(e) => st.toast("error", format!("Sign-in: {e}")),
         }
@@ -237,5 +328,80 @@ mod tests {
         assert!(parse_deep_link("flo://other?code=abc").is_none());
         assert!(parse_deep_link("https://auth?code=abc").is_none());
         assert!(parse_deep_link("flo://auth?code=").is_none());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("flo-signin-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn states_are_compared_exactly() {
+        assert!(link_answers_pending(Some("abc123"), Some("abc123")));
+        assert!(!link_answers_pending(Some("abc123"), Some("abc124")));
+        assert!(!link_answers_pending(Some("abc123"), Some("abc1234")));
+        assert!(!link_answers_pending(Some(""), Some("")));
+    }
+
+    #[test]
+    fn a_link_or_code_without_a_sign_in_started_here_is_refused() {
+        // an attacker's flo://auth?code=… on a signed-out (or signed-in) install: nothing pending
+        assert_eq!(pending_for(None, Some("s1"), true), Err(NO_PENDING));
+        assert_eq!(pending_for(None, None, true), Err(NO_PENDING));
+        // the paste-code box is held to the same rule
+        assert_eq!(pending_for(None, None, false), Err(NO_PENDING));
+    }
+
+    #[test]
+    fn only_the_attempt_started_here_is_answered() {
+        let p = PendingSignIn { state: "s1".into(), verifier: "v".repeat(43), started: 100 };
+        assert_eq!(pending_for(Some(&p), Some("s1"), true), Ok(p.clone()));
+        // a link from another attempt, or one that hides its state
+        assert_eq!(pending_for(Some(&p), Some("s2"), true), Err(OTHER_ATTEMPT));
+        assert_eq!(pending_for(Some(&p), None, true), Err(OTHER_ATTEMPT));
+        // a pasted code carries no state: the verifier binds it (the website checks the challenge)
+        assert_eq!(pending_for(Some(&p), None, false), Ok(p.clone()));
+        assert_eq!(pending_for(Some(&p), Some("s2"), false), Err(OTHER_ATTEMPT));
+    }
+
+    #[test]
+    fn the_pending_sign_in_survives_a_restart_and_expires() {
+        let d = dir();
+        let p = begin_pending(&d, 1_000).unwrap();
+        assert_eq!(p.verifier.len(), 43);
+        // cold start: a new process reads the same verifier back
+        assert_eq!(load_pending(&d, 1_000 + 60), Some(p.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(pending_path(&d)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // a second start replaces the first (its link is then "another attempt")
+        let q = begin_pending(&d, 1_100).unwrap();
+        assert_ne!((q.state.as_str(), q.verifier.as_str()), (p.state.as_str(), p.verifier.as_str()));
+        assert_eq!(pending_for(load_pending(&d, 1_101).as_ref(), Some(&p.state), true), Err(OTHER_ATTEMPT));
+        // expired: gone from disk too
+        assert_eq!(load_pending(&d, 1_100 + PENDING_TTL_SECS + 1), None);
+        assert!(!pending_path(&d).exists());
+        // used: cleared
+        begin_pending(&d, 2_000).unwrap();
+        clear_pending(&d);
+        assert_eq!(load_pending(&d, 2_001), None);
+        // garbage on disk is not a sign-in
+        std::fs::write(pending_path(&d), "{").unwrap();
+        assert_eq!(load_pending(&d, 2_001), None);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn the_browser_gets_the_challenge_never_the_verifier() {
+        let p = PendingSignIn { state: "abc".into(), verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into(), started: 0 };
+        let url = connect_url("https://flo.example.com", &p);
+        assert_eq!(url, "https://flo.example.com/app/connect?state=abc&challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert!(!url.contains(&p.verifier));
     }
 }

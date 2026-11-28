@@ -3,18 +3,36 @@ import { Platform } from 'react-native';
 import Native, { type FloBubbleNative } from '../../modules/flo-bubble';
 import { MOCK_APPS, isMockMode, mockBubbleHistory, mockBubbleState, mockSpeechSupport } from '../api/mock';
 
-export type BubbleState = 'unavailable' | 'off' | 'paused' | 'on';
+/**
+ * stalled: switched on in Android's Accessibility settings, but Android isn't running it (it stopped
+ * the service in the background and didn't bring it back). The bubble can't appear until the switch
+ * is turned off and on again, so the app must say so instead of "On".
+ */
+export type BubbleState = 'unavailable' | 'off' | 'stalled' | 'paused' | 'on';
 
-/** Where the bubble stands (unit-tested): needs the native module, the service switched on, and the user's switch. */
-export function bubbleState(native: Pick<FloBubbleNative, 'isServiceOn' | 'isEnabled'> | null, os: string = Platform.OS): BubbleState {
+/**
+ * Where the bubble stands (unit-tested): needs the native module, the service switched on and really
+ * running, and the user's switch. [settled]: false for the first seconds after the app starts, while
+ * Android may still be connecting the service (never call that stalled).
+ */
+export function bubbleState(
+  native: Pick<FloBubbleNative, 'isServiceOn' | 'isEnabled' | 'isServiceRunning'> | null,
+  os: string = Platform.OS,
+  settled = true,
+): BubbleState {
   if (os !== 'android' || !native) return 'unavailable';
   try {
     if (!native.isServiceOn()) return 'off';
+    if (settled && native.isServiceRunning && !native.isServiceRunning()) return 'stalled';
     return native.isEnabled() ? 'on' : 'paused';
   } catch {
     return 'unavailable';
   }
 }
+
+/** Android connects the service within a second or so of the app starting: wait this long before calling it stalled. */
+export const STALL_GRACE_MS = 6000;
+const startedAt = Date.now();
 
 /** The one step left before the bubble works (unit-tested). */
 export type EnableStep = 'mic' | 'unblock' | 'accessibility' | 'done';
@@ -107,7 +125,7 @@ export const bubble = {
       const s = mockBubbleState();
       return s === 'off' ? 'off' : mockOn ? 'on' : 'paused';
     }
-    return bubbleState(Native);
+    return bubbleState(Native, Platform.OS, Date.now() - startedAt >= STALL_GRACE_MS);
   },
   /** The native module is here (Android build with the bubble), or the web preview. */
   present: () => mock || (Platform.OS === 'android' && !!Native),

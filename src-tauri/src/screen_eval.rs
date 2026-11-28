@@ -48,6 +48,9 @@ struct Case {
     general: bool,
     #[serde(default)]
     insert: bool,
+    /// the action the request asks for (open_url, automate, add_todo, insert_text): a command
+    #[serde(default)]
+    action: Option<String>,
 }
 
 fn dir() -> PathBuf {
@@ -242,7 +245,24 @@ fn now_every_screen_answer_reaches_the_model() {
             assert!(!p.screen.is_empty() && p.image.is_some(), "a draft reads the screen");
         }
         assert!(p.screen.chars().count() <= screen_ctx::SCREEN_BUDGET + 600, "{}: screen part over budget", c.id);
+        // a command is never taken for a question, so the action guard lets its action run with
+        // the screen in the prompt
+        if let Some(kind) = &c.action {
+            assert!(!assistant::only_asks(&c.q), "{}: a command read as a question", c.id);
+            let a = match kind.as_str() {
+                "open_url" => crate::model::AssistantAction::OpenUrl { url: "https://elevenlabs.io/app/billing".into() },
+                "automate" => crate::model::AssistantAction::Automate { goal: c.q.clone() },
+                "insert_text" => crate::model::AssistantAction::InsertText { text: "Hi Daniel,\nattached.".into() },
+                _ => crate::model::AssistantAction::AddTodo { title: "x".into(), project: None, due: None },
+            };
+            assert!(assistant::action_guard(&c.q, &a, true, c.insert, &s.app).is_none(), "{}: its own action was blocked", c.id);
+        }
     }
+    // and the plain questions are protected: text planted on the screen can't make them open a
+    // link or start screen control
+    let questions: Vec<&Case> = cases.iter().filter(|c| c.action.is_none() && !c.insert && !c.general).collect();
+    let guarded = questions.iter().filter(|c| assistant::only_asks(&c.q)).count();
+    assert!(guarded * 10 >= questions.len() * 8, "only {guarded} of {} screen questions are recognised as questions", questions.len());
     assert!(misses.is_empty(), "the answer doesn't reach the model for: {misses:?}");
 }
 

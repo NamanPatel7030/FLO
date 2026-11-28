@@ -89,9 +89,57 @@ pub fn migrate(s: &mut Settings) -> bool {
 
 pub fn save(data_dir: &Path, s: &Settings) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    let tmp = data_dir.join("settings.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
-    std::fs::rename(tmp, path(data_dir))?;
+    write_private(&path(data_dir), serde_json::to_string_pretty(s)?.as_bytes())
+}
+
+/// Create (or truncate) a file only this user can read (0600 on Unix; Windows keeps the profile's ACL).
+pub fn create_private(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(p)?;
+    restrict(p);
+    Ok(f)
+}
+
+/// Open a private file for appending (the log): created 0600, and an older 0644 one is tightened.
+pub fn append_private(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(p)?;
+    restrict(p);
+    Ok(f)
+}
+
+/// Tighten an existing file to owner-only (a file made by an older build was 0644).
+pub fn restrict(_p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_p, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Write a private file atomically: a 0600 temp file beside it, flushed, then renamed over it.
+pub fn write_private(p: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = p.with_file_name(name);
+    let mut f = create_private(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, p)?;
     Ok(())
 }
 
@@ -111,6 +159,30 @@ mod tests {
         s.user_name = "Parth".into();
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir).user_name, "Parth");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_and_private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("flo-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a settings file left 0644 by an older build is tightened by the next save
+        std::fs::write(path(&dir), "{}").unwrap();
+        std::fs::set_permissions(path(&dir), std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&dir, &Settings::default()).unwrap();
+        assert_eq!(std::fs::metadata(path(&dir)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.join("settings.json.tmp").exists(), "the temp file is renamed away");
+        // the log: an old 0644 file is tightened and kept, a new one starts 0600
+        let f = dir.join("x.log");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(append_private(&f).unwrap());
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "old");
+        drop(append_private(&dir.join("new.log")).unwrap());
+        assert_eq!(std::fs::metadata(dir.join("new.log")).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(dir).ok();
     }
 

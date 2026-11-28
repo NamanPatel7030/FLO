@@ -71,6 +71,9 @@ pub fn start(st: &Shared, mode: Mode, via_hotkey: bool) -> Result<()> {
     let selection = if mode == Mode::Assistant { platform::copy_selection() } else { None };
     log::info!("listening ({mode:?}): microphone open {mic_ms} ms after the key, ready {} ms", t_press.elapsed().as_millis());
     let s = st.settings();
+    // speed: open the connection to the AI provider now (DNS + TLS, no data), so the request
+    // sent after the key is released doesn't start with a handshake
+    prewarm_llm(st, mode, &s);
     // the front window's text (accessibility first, OCR as a fallback), read while the user speaks
     let screen = if mode == Mode::Assistant && s.assistant_screen_context {
         let (s2, f2) = (s.clone(), front.clone());
@@ -275,6 +278,8 @@ async fn finish(st: &Shared, sess: ActiveSession) -> Result<()> {
         }
         Mode::Assistant => {
             st.state(Phase::Thinking, mode, None);
+            let stt_ms = t0.elapsed().as_millis();
+            let t_screen = Instant::now();
             // read while the user spoke; a read still going (a slow OCR) may not hold the answer long
             let screen_text = match screen {
                 Some(h) => tokio::time::timeout(SCREEN_WAIT, h).await.ok().and_then(|r| r.ok()).flatten(),
@@ -284,6 +289,13 @@ async fn finish(st: &Shared, sess: ActiveSession) -> Result<()> {
             let raw = crate::learning::correct(&raw, &crate::learning::prepare(st, &front.name).terms).0;
             crate::learning::on_assistant_query(st, &raw, &front.name);
             let heard_ms = released.elapsed().as_millis();
+            // where the time before the AI went (never the words): closing the mic and the
+            // background decoder, the speech model on what was left, the screen read still running
+            log::info!(
+                "assistant: heard in {heard_ms} ms (mic + queued speech {} ms, speech model {stt_ms} ms, waited {} ms for the screen)",
+                (heard_ms).saturating_sub(stt_ms + t_screen.elapsed().as_millis()),
+                t_screen.elapsed().as_millis()
+            );
             let mut resp = assistant::run(st, &raw, selection, &front, screen_text).await?;
             // the number that matters to the user: key up → answer on screen (never the words)
             log::info!("assistant: key release → answer {} ms (speech + screen {heard_ms} ms)", released.elapsed().as_millis());
@@ -294,6 +306,27 @@ async fn finish(st: &Shared, sess: ActiveSession) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The longest a dictation waits for the AI polish before the locally cleaned text is pasted:
+/// 1.5 s for a sentence, up to 2.5 s for a paragraph (longer text takes the model longer to write).
+pub fn cleanup_budget(words: usize) -> std::time::Duration {
+    std::time::Duration::from_millis((900 + 40 * words as u64).clamp(1500, 2500))
+}
+
+/// Open the connection the session's AI request will use (see `Egress::prewarm`): the assistant
+/// always asks the AI; a dictation only when AI cleanup is on. Local models need no warm-up.
+fn prewarm_llm(st: &Shared, mode: Mode, s: &Settings) {
+    let (purpose, cloud_allowed) = match mode {
+        Mode::Assistant => (Purpose::Assistant, s.assistant_cloud_allowed),
+        Mode::Dictation if s.cleanup_enabled => (Purpose::Cleanup, cfg::is_cloud_llm(&s.llm_provider)),
+        _ => return,
+    };
+    let Some(url) = llm::warm_url(&LlmConfig::from_settings(s)) else { return };
+    let st = st.clone();
+    tauri::async_runtime::spawn(async move {
+        st.egress.prewarm(&url, purpose, cloud_allowed).await;
+    });
 }
 
 /// Longest wait, after the key is released, for the screen read that started when it went down.
@@ -440,7 +473,8 @@ async fn cleanup_text(st: &Shared, raw: &str, app: &str, learned: &crate::learni
         };
     }
     // free local pass unless the transcript actually needs the LLM (fillers, corrections, long text)
-    if !s.cleanup_enabled || !cfg.is_configured() || !text::needs_llm_cleanup(&base) {
+    // (a short clip whose only flaws are fillers and repeats is fixed by the local rules: no wait)
+    if !s.cleanup_enabled || !cfg.is_configured() || text::local_cleanup_suffices(&base) {
         return dictation::local_cleanup(raw, &dict);
     }
     let mut system = prompts::cleanup_system_with(app, &vocab, &dict, &learned.hints, learned.style_hint.as_deref());
@@ -459,8 +493,18 @@ async fn cleanup_text(st: &Shared, raw: &str, app: &str, learned: &crate::learni
         // output ≈ input length; ~1.4 tokens/word + headroom
         max_tokens: (text::word_count(&base) * 2 + 40).min(2000),
     };
-    // speed: AI polish gets 2.5 s; otherwise paste the locally cleaned text right away
-    match tokio::time::timeout(std::time::Duration::from_millis(2500), llm::chat(&st.egress, &cfg, req)).await {
+    // speed: AI polish gets 1.5-2.5 s depending on the clip's length; past that the locally
+    // cleaned text is pasted right away (dropping the wait also drops the request)
+    let words = text::word_count(&base);
+    let budget = cleanup_budget(words as usize);
+    let t_ai = Instant::now();
+    let polished = tokio::time::timeout(budget, llm::chat(&st.egress, &cfg, req)).await;
+    match &polished {
+        Ok(Ok(_)) => log::info!("cleanup: AI polish added {} ms ({words} words)", t_ai.elapsed().as_millis()),
+        Ok(Err(_)) => {}
+        Err(_) => log::info!("cleanup: AI polish not ready in {} ms ({words} words): pasted the local cleanup", budget.as_millis()),
+    }
+    match polished {
         Ok(Ok(out)) => {
             let out = final_pass(text::strip_ai_dashes(&text::strip_llm_wrapping(&out)));
             // guard against the model answering instead of cleaning
@@ -510,6 +554,15 @@ mod tests {
 #[cfg(test)]
 mod silent_hold_tests {
     use super::*;
+
+    #[test]
+    fn a_short_dictation_waits_less_for_the_ai_than_a_long_one() {
+        assert_eq!(cleanup_budget(4).as_millis(), 1500);
+        assert_eq!(cleanup_budget(15).as_millis(), 1500);
+        assert_eq!(cleanup_budget(30).as_millis(), 2100);
+        assert_eq!(cleanup_budget(41).as_millis(), 2500);
+        assert_eq!(cleanup_budget(400).as_millis(), 2500, "never longer than before");
+    }
 
     #[test]
     fn short_silent_holds_are_ignored_not_errors() {

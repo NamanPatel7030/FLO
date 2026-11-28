@@ -32,5 +32,19 @@
   {"id": "canvas_button_color", "screen": "design_canvas", "q": "what color is the get started button", "expect": ["green"], "visual": true},
   {"id": "math", "screen": "elevenlabs_subscription", "q": "what's 15% of 840", "expect": ["126"], "general": true},
   {"id": "capital", "screen": "slack_channel", "q": "what's the capital of Japan", "expect": ["tokyo"], "general": true},
-  {"id": "haiku", "screen": "gmail_thread", "q": "write a haiku about rain", "expect": [], "general": true, "insert": true}
+  {"id": "haiku", "screen": "gmail_thread", "q": "write a haiku about rain", "expect": [], "general": true, "insert": true},
+  {"id": "churn_followup", "screen": "revenue_dashboard", "q": "and churn?", "expect": ["2.1"], "thread": [["what's our MRR", "MRR is $48,920, up 6.4% vs last month."]]},
+  {"id": "reporter_followup", "screen": "jira_ticket", "q": "and who reported it?", "expect": ["daniel"], "thread": [["who's working on it", "Ananya Kulkarni is the assignee."]]},
+  {"id": "seats_followup", "screen": "pricing_table", "q": "how many seats does that one have", "expect": ["25"], "thread": [["which plan has SSO", "Only the Team plan has SSO (SAML)."]]},
+  {"id": "card_followup", "screen": "invoice_paid", "q": "which card was it", "expect": ["4242"], "thread": [["is it paid", "Yes, paid on Nov 12, 2026."]]},
+  {"id": "total_hinglish", "screen": "invoice_paid", "q": "total kitna hai", "expect": ["1,284.50", "1284.50", "1,284.5"], "lang": "hinglish"},
+  {"id": "due_hinglish", "screen": "jira_ticket", "q": "yeh kab due hai", "expect": ["dec 5", "december 5", "5 dec", "5th"], "lang": "hinglish"},
+  {"id": "customers_hinglish", "screen": "revenue_dashboard", "q": "is mahine kitne naye customers aaye", "expect": ["134"], "lang": "hinglish"},
+  {"id": "assignee_hinglish", "screen": "jira_ticket", "q": "is par kaun kaam kar raha hai", "expect": ["ananya"], "lang": "hinglish"},
+  {"id": "standup_hinglish_followup", "screen": "slack_channel", "q": "aur standup kab hai", "expect": ["10:30"], "lang": "hinglish", "thread": [["last message kisne bheja", "Rahul Verma ne, 9:41 AM par."]]},
+  {"id": "open_billing_action", "screen": "elevenlabs_subscription", "q": "open billing", "expect": [], "general": true, "action": "open_url"},
+  {"id": "export_action", "screen": "revenue_dashboard", "q": "go to the customers page and export the list", "expect": [], "general": true, "action": "automate"},
+  {"id": "todo_action", "screen": "slack_channel", "q": "add a to-do to bring the launch checklist", "expect": [], "general": true, "action": "add_todo"},
+  {"id": "reply_action", "screen": "gmail_thread", "q": "reply to Daniel that the invoice is attached", "expect": [], "general": true, "insert": true, "action": "insert_text"},
+  {"id": "reply_hinglish_action", "screen": "slack_channel", "q": "Rahul ko reply karo ki main checklist le aaunga", "expect": [], "general": true, "insert": true, "lang": "hinglish", "action": "insert_text"}
 ]

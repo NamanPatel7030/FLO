@@ -7,6 +7,7 @@ import type {
   CalendarEvent,
   AgendaItem,
   FollowupDraft,
+  MeetingProgress,
   GoogleCalendar,
   GoogleStatus,
   MeetingAlertAction,
@@ -197,6 +198,10 @@ export const api = {
   startEventNotes: (occurrence: string) => call<Note>("start_event_notes", { occurrence }),
   /** a follow-up email to the guests, drafted from the notes (never sent by Flo) */
   meetingFollowupDraft: (noteId: string) => call<FollowupDraft>("meeting_followup_draft", { noteId }),
+  /** A question about one meeting, answered from its transcript only (with [mm:ss] of the lines). */
+  meetingAsk: (noteId: string, question: string) => call<string>("meeting_ask", { noteId, question }),
+  /** What Flo is doing with a stopped meeting right now; null when it's done. */
+  meetingProgress: (noteId: string) => call<MeetingProgress | null>("meeting_progress", { noteId }),
   gmailSyncNow: () => call<number>("gmail_sync_now"),
   confirmAction: (id: string, approve: boolean) => call<string>("confirm_action", { id, approve }),
   /** Claude Code permission prompt: allow | deny | terminal (answer it in the terminal instead) */

@@ -65,12 +65,31 @@ pub fn installer_url(os: &str, appimage: bool) -> Option<String> {
     Some(format!("{RELEASES}/{file}"))
 }
 
+/// The update check goes over https (plain http only to this computer, for development).
+pub fn update_url_ok(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" || (u.scheme() == "http" && matches!(u.host_str(), Some("localhost" | "127.0.0.1"))))
+}
+
 /// Windows / Linux: is a newer version out? Asks the update endpoint as a Mac would (one version
 /// for every platform) and answers with the installer to download.
 async fn check_installer(app: &AppHandle, base: &str) -> Result<UpdateInfo, String> {
     let cur = current(app);
     let url = format!("{}/api/updates/darwin/aarch64/{cur}", base.trim_end_matches('/'));
-    let res = reqwest::Client::new().get(&url).timeout(Duration::from_secs(30)).send().await.map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    // through the egress guard (the account host only, redirects re-checked, in the network log)
+    let st = app.state::<Shared>();
+    st.egress.check(&url, crate::egress::Purpose::Account, true).map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    if !update_url_ok(&url) {
+        return Err("Couldn't check for updates: the update address must be https.".into());
+    }
+    let res = st
+        .egress
+        .client(crate::egress::Purpose::Account, true)
+        .get(&url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't check for updates: {}", e.without_url()))?;
+    st.egress.record(&url, crate::egress::Purpose::Account, 0);
     if res.status() == reqwest::StatusCode::NO_CONTENT {
         return Ok(UpdateInfo { current: cur, ..Default::default() });
     }
@@ -264,5 +283,17 @@ mod tests {
         let j = serde_json::to_value(UpdateEvent::Ready { version: "0.2.0".into() }).unwrap();
         assert_eq!(j["phase"], "ready");
         assert_eq!(j["version"], "0.2.0");
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn the_update_check_is_https_only() {
+        assert!(super::update_url_ok("https://flo.example.com/api/updates/darwin/aarch64/0.1.11"));
+        assert!(super::update_url_ok("http://127.0.0.1:3000/api/updates/darwin/aarch64/0.1.11"));
+        assert!(!super::update_url_ok("http://flo.example.com/api/updates/darwin/aarch64/0.1.11"));
+        assert!(!super::update_url_ok("file:///etc/passwd"));
+        assert!(!super::update_url_ok("nonsense"));
     }
 }

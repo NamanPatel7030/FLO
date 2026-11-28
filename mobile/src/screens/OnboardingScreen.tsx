@@ -88,7 +88,8 @@ export function OnboardingScreen({ onScan, onEnterCode, error }: { onScan: () =>
   const [page, setPage] = useState(prefs.onboarded ? PAGES - 1 : 0);
   const [cam, setCam] = useState<Perm>('unknown');
   const [mic, setMic] = useState<Perm>('unknown');
-  const notif: Perm = flo.permission.state === 'granted' ? 'granted' : flo.permission.state === 'denied' ? 'denied' : 'unknown';
+  // Android 13+ reports "denied" before it has ever asked: only a refusal that can't be asked again is one
+  const notif: Perm = flo.permission.state === 'granted' ? 'granted' : flo.permission.state === 'denied' && !flo.permission.canAskAgain ? 'denied' : 'unknown';
   const slide = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
@@ -154,7 +155,7 @@ export function OnboardingScreen({ onScan, onEnterCode, error }: { onScan: () =>
             <View style={{ gap: 10, marginTop: 18 }}>
               <Feature delay={80} icon="claude" title="Know when work is done" body="Claude finished, to-dos due, reminders and meeting notes, while you're Away." />
               <Feature delay={160} icon="sparkle" title="Ask Flo by voice" body="Your computer answers with your own assistant and your own data." />
-              <Feature delay={240} icon="mic" title="Dictate on the go" body="Speak a to-do or a note and it lands on your computer." />
+              <Feature delay={240} icon="mic" title="Dictate in any app" body="A small Flo bubble sits beside every text field. Tap it and talk, in English, Hindi or Hinglish." />
               <Feature delay={320} icon="moon" title="Away mode" body="Lock your computer and updates follow you here. Come back and they stop." />
             </View>
           </View>
@@ -170,7 +171,7 @@ export function OnboardingScreen({ onScan, onEnterCode, error }: { onScan: () =>
             </Text>
             <View style={{ gap: 10, marginTop: 16 }}>
               <PermRow testID="allow-camera" icon="qr" title="Camera" body="Only to scan the pairing code on your computer." state={cam} onPress={() => void askCamera()} />
-              <PermRow testID="allow-mic" icon="mic" title="Microphone" body="Only while you hold Ask or Dictate." state={mic} onPress={() => void askMic()} />
+              <PermRow testID="allow-mic" icon="mic" title="Microphone" body="Only while you talk to Flo: Ask, Dictate or the bubble." state={mic} onPress={() => void askMic()} />
               <PermRow testID="allow-notifications" icon="bell" title="Notifications" body="Updates from your computer while you're Away." state={notif} onPress={() => void flo.requestPermission()} />
             </View>
           </View>

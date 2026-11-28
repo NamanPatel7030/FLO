@@ -486,3 +486,206 @@ fn lid_probe() {
         }
     }
 }
+
+/// One raw whisper.cpp pass for `stt_profile`: (text, mean token probability, ms).
+#[allow(clippy::too_many_arguments)]
+fn prof_pass(ctx: &whisper_rs::WhisperContext, state: &mut whisper_rs::WhisperState, audio: &[f32], lang: &str, prompt: &str, audio_ctx: i32, max_tokens: i32, n_threads: i32, fallback: bool) -> (String, f32, u128) {
+    let mut p = whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+    p.set_language(Some(lang));
+    p.set_translate(false);
+    p.set_print_progress(false);
+    p.set_print_realtime(false);
+    p.set_print_special(false);
+    p.set_print_timestamps(false);
+    p.set_suppress_blank(true);
+    p.set_no_context(true);
+    p.set_no_timestamps(true);
+    p.set_single_segment(true);
+    if audio_ctx > 0 {
+        p.set_audio_ctx(audio_ctx);
+    }
+    if !fallback {
+        p.set_temperature_inc(0.0);
+    }
+    if max_tokens > 0 {
+        p.set_max_tokens(max_tokens);
+    }
+    p.set_n_threads(n_threads);
+    if !prompt.is_empty() {
+        p.set_initial_prompt(prompt);
+    }
+    let buf = padded(audio);
+    let t = std::time::Instant::now();
+    state.full(p, &buf).unwrap();
+    let ms = t.elapsed().as_millis();
+    let eot = ctx.token_eot();
+    let mut out = String::new();
+    let mut probs = vec![];
+    for i in 0..state.full_n_segments().unwrap_or(0) {
+        out.push_str(&state.full_get_segment_text_lossy(i).unwrap_or_default());
+        for j in 0..state.full_n_tokens(i).unwrap_or(0) {
+            if let Ok(d) = state.full_get_token_data(i, j) {
+                if d.id < eot {
+                    probs.push(d.p);
+                }
+            }
+        }
+    }
+    (out.trim().to_string(), mean_confidence(&probs), ms)
+}
+
+/// Where a clip's time goes, model by model: cold load, state creation, encoder cost by window,
+/// decoder cost, threads, prompt, and what each model writes for English / Hindi / Hinglish
+/// speech with the language fixed to "en" or "hi" (one pass, no detection).
+/// FLO_DICT_MANIFEST=… FLO_PROF_MODELS='a.bin;b.bin' cargo test --release --lib stt_profile -- --ignored --nocapture
+/// FLO_PROF_LEVEL=-35 scales the speech to that dBFS first (then Flo's own front end runs).
+#[test]
+#[ignore]
+fn stt_profile() {
+    let (Ok(manifest), Ok(models)) = (std::env::var("FLO_DICT_MANIFEST"), std::env::var("FLO_PROF_MODELS")) else { return };
+    let only = std::env::var("FLO_DICT_ONLY").unwrap_or_default();
+    let level: Option<f32> = std::env::var("FLO_PROF_LEVEL").ok().and_then(|v| v.parse().ok());
+    let clips: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let clips: Vec<&Value> = clips.iter().filter(|c| only.is_empty() || c["name"].as_str().unwrap().starts_with(&only)).collect();
+    let n_thr = threads() as i32;
+    for model in models.split(';').filter(|m| !m.is_empty()) {
+        let model = PathBuf::from(model);
+        let name = model.file_name().unwrap().to_string_lossy().to_string();
+        let w = LocalWhisper::default();
+        let t = std::time::Instant::now();
+        let ctx = w.context(&model).unwrap();
+        let load_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        let mut state = ctx.create_state().unwrap();
+        let first_state = t.elapsed().as_millis();
+        let silence = vec![0.0f32; 16_000 * 2];
+        let t = std::time::Instant::now();
+        let _ = prof_pass(&ctx, &mut state, &silence, "en", "", 384, 4, n_thr, false);
+        let first_decode = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            drop(ctx.create_state().unwrap());
+        }
+        let state_ms = t.elapsed().as_millis() / 3;
+        println!("== {name}: load {load_ms} ms, first state {first_state} ms, first decode (kernels) {first_decode} ms, create_state {state_ms} ms, RAM {:?} MB", footprint_mb().map(|m| m.round()));
+        // encoder cost by window (1 token), three runs each
+        let tone: Vec<f32> = (0..16_000 * 5).map(|i| (i as f32 / 9.0).sin() * 0.1).collect();
+        for n in [256, 384, 512, 768, 1024, 1500] {
+            let ms: Vec<u128> = (0..3).map(|_| prof_pass(&ctx, &mut state, &tone, "en", "", n, 1, n_thr, false).2).collect();
+            println!("   encode audio_ctx {n:4}: {ms:?} ms");
+        }
+        let mut agg: std::collections::BTreeMap<String, (f64, usize, Vec<u128>, f64, usize)> = Default::default();
+        for c in &clips {
+            let cname = c["name"].as_str().unwrap();
+            let clang = c["lang"].as_str().unwrap();
+            let expect = c["text"].as_str().unwrap();
+            let roman = c["roman"].as_str();
+            let mut raw = read_wav(c["wav"].as_str().unwrap());
+            if let Some(db) = level {
+                let k = 10f32.powf(db / 20.0) / crate::audio::speech_level(&raw).max(1e-9);
+                raw = add_noise(&raw.iter().map(|v| v * k).collect::<Vec<_>>(), 0.0006);
+            }
+            let (audio, _) = crate::audio::normalize_speech(&crate::audio::trim_silence(&raw));
+            let secs = audio.len() as f32 / 16_000.0;
+            let clip_ctx = audio_ctx_for(secs);
+            let prompt = "Flo, Priya, Rahul, Taj, Slack.";
+            // a window with less margin and a lower floor than `audio_ctx_for`
+            let tight = ((((secs + 0.5) * 50.0).ceil() as i32 + 63) / 64 * 64).clamp(192, 1500);
+            // `audio_ctx_for` with a floor of 256 frames instead of 384
+            let floor256 = ((((secs + 1.0) * 50.0).ceil() as i32 + 63) / 64 * 64).clamp(256, 1500);
+            // (variant, language, prompt, window, threads, fresh state, fallback). A state is only
+            // reused once, to show why Flo never does: a state that last ran a larger window
+            // decodes garbage on a smaller one.
+            let all: Vec<(&str, &str, &str, i32, i32, bool, bool)> = vec![
+                ("en clip", "en", "", clip_ctx, n_thr, true, true),
+                ("en clip reused-state", "en", "", clip_ctx, n_thr, false, true),
+                ("en clip 4thr", "en", "", clip_ctx, 4, true, true),
+                ("en clip nofallback", "en", "", clip_ctx, n_thr, true, false),
+                ("en clip prompt", "en", prompt, clip_ctx, n_thr, true, true),
+                ("en clip hinglish-prompt", "en", HINGLISH_PROMPT, clip_ctx, n_thr, true, true),
+                ("en tight", "en", "", tight, n_thr, true, true),
+                ("en floor256", "en", "", floor256, n_thr, true, true),
+                ("en floor256 hinglish-prompt", "en", HINGLISH_PROMPT, floor256, n_thr, true, true),
+                ("en ctx768", "en", "", 768.max(clip_ctx), n_thr, true, true),
+                ("en full", "en", "", 0, n_thr, true, true),
+                ("hi clip", "hi", "", clip_ctx, n_thr, true, true),
+                ("hi full", "hi", "", 0, n_thr, true, true),
+            ];
+            let pick = std::env::var("FLO_PROF_VARIANTS").unwrap_or_default();
+            let variants: Vec<_> = all.into_iter().filter(|v| pick.is_empty() || pick.split(',').any(|p| p == v.0)).collect();
+            for (v, lang, pr, actx, thr, fresh, fb) in variants {
+                let (text, conf, ms) = if fresh {
+                    let t = std::time::Instant::now();
+                    let mut st = ctx.create_state().unwrap();
+                    let r = prof_pass(&ctx, &mut st, &audio, lang, pr, actx, max_tokens_for(secs, lang), thr, fb);
+                    (r.0, r.1, t.elapsed().as_millis())
+                } else {
+                    prof_pass(&ctx, &mut state, &audio, lang, pr, actx, max_tokens_for(secs, lang), thr, fb)
+                };
+                let text = collapse_loops(&text);
+                let shown = crate::hinglish::to_roman(&text);
+                let (e, hw) = (wer(expect, &text).min(1.0), roman.map(|r| crate::hinglish::wer(r, &shown).min(1.0)));
+                let translated = (clang == "hi" || clang == "hi-en") && !text.is_empty() && !crate::hinglish::has_devanagari(&text) && !crate::hinglish::looks_hinglish(&text);
+                let a = agg.entry(format!("{clang:5} {v}")).or_default();
+                a.0 += hw.unwrap_or(e as f64);
+                a.1 += 1;
+                a.2.push(ms);
+                a.3 += conf as f64;
+                a.4 += usize::from(translated);
+                println!("{cname:9} {secs:4.1}s {v:24} {ms:5} ms conf {conf:.2} wer {:.2}{} | {text}", hw.unwrap_or(e as f64), if translated { " TRANSLATED" } else { "" });
+            }
+        }
+        println!("\n== {name}: speech-lang variant | n | WER (Hinglish WER for hi / hi-en) | conf | translated | ms p50 | ms p95");
+        for (k, (wsum, n, mut ms, conf, tr)) in agg {
+            ms.sort();
+            println!("{k:32} | {n:2} | {:.3} | {:.2} | {tr:2} | {:5} | {:5}", wsum / n as f64, conf / n as f64, ms[ms.len() / 2], ms[(ms.len() * 95 / 100).min(ms.len() - 1)]);
+        }
+    }
+}
+
+/// The compact copies end to end: two full-precision models loaded and decoding, the copies made
+/// in the background, the loaded models swapped for them, then a cold load of both.
+/// FLO_COMPACT_DIR is a scratch folder holding (links to) ggml-hinglish-apex.bin and
+/// ggml-large-v3-turbo.bin; the copies are written there.
+/// FLO_COMPACT_DIR=… FLO_DICT_MANIFEST=… cargo test --release --lib compact_copy_real -- --ignored --nocapture
+#[test]
+#[ignore]
+fn compact_copy_real() {
+    let (Ok(dir), Ok(manifest)) = (std::env::var("FLO_COMPACT_DIR"), std::env::var("FLO_DICT_MANIFEST")) else { return };
+    let dir = PathBuf::from(dir);
+    let (apex, turbo) = (dir.join("ggml-hinglish-apex.bin"), dir.join("ggml-large-v3-turbo.bin"));
+    let clips: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let clip = |name: &str| read_wav(clips.iter().find(|c| c["name"] == name).unwrap()["wav"].as_str().unwrap());
+    let (en, hi) = (clip("in_en1"), clip("hien_r3"));
+    let w = Arc::new(LocalWhisper::default());
+    *w.auto_langs.lock() = vec!["en".into(), "hi".into()];
+    let say = |w: &LocalWhisper| {
+        let t = std::time::Instant::now();
+        let a = w.dictate_as(&apex, &en, "auto", "", HindiScript::Hinglish).unwrap().text;
+        let b = w.dictate_as(&apex, &hi, "auto", "", HindiScript::Hinglish).unwrap().text;
+        (a, b, t.elapsed().as_millis())
+    };
+    let t = std::time::Instant::now();
+    w.warm(&apex);
+    w.warm(&turbo);
+    let cold_full = t.elapsed().as_millis();
+    let before = say(&w);
+    println!("full precision: cold load of both {cold_full} ms, RAM {:?} MB, {before:?}", footprint_mb().map(|m| m.round()));
+    let t = std::time::Instant::now();
+    w.compact_in_background(vec![apex.clone(), turbo.clone()]);
+    while w.compacting.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(t.elapsed().as_secs() < 300, "the copies were never finished");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(file_to_load(&apex) != apex && file_to_load(&turbo) != turbo, "no compact copies in {}", dir.display());
+    let after = say(&w);
+    println!("compact copies made and swapped in after {} ms: RAM {:?} MB, {after:?}", t.elapsed().as_millis(), footprint_mb().map(|m| m.round()));
+    w.unload();
+    let t = std::time::Instant::now();
+    w.warm(&apex);
+    w.warm(&turbo);
+    println!("compact: cold load of both {} ms, RAM {:?} MB, {:?}", t.elapsed().as_millis(), footprint_mb().map(|m| m.round()), say(&w));
+    // a second request has nothing left to do
+    w.compact_in_background(vec![apex.clone(), turbo.clone()]);
+    assert!(!w.compacting.load(std::sync::atomic::Ordering::SeqCst));
+}

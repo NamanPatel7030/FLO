@@ -315,6 +315,19 @@ export interface AssistantResponse {
   threadId?: string;
   /** where the request came from: notch | typed | phone | agent | skill (absent on old exchanges) */
   source?: string;
+  /** notch only: the reply is still being written (built from `flo://assistant-delta` events);
+   *  the finished answer replaces it */
+  streaming?: boolean;
+}
+
+/** The reply so far of an answer that is still streaming in (Rust: `AssistantDelta`). */
+export interface AssistantDelta {
+  /** the id the finished AssistantResponse will have */
+  id: string;
+  query: string;
+  reply: string;
+  /** where it is shown: "notch" */
+  target: string;
 }
 
 /** One Assistant conversation thread, most recently active first in lists. */
@@ -855,9 +868,15 @@ export const EV = {
   level: "flo://level",
   transcript: "flo://transcript",
   assistant: "flo://assistant",
+  /** the reply so far while the answer is still being written; the finished one follows on `assistant` */
+  assistantDelta: "flo://assistant-delta",
   /** an exchange was added to the Assistant history (any source: notch, typed, phone, agent, skill) */
   assistantLog: "flo://assistant-log",
   meeting: "flo://meeting",
+  /** what Flo is doing with a stopped meeting (transcribing the last clips … writing the notes) */
+  meetingProgress: "flo://meeting-progress",
+  /** the notes as they are being written (the text so far) */
+  meetingDraft: "flo://meeting-notes-draft",
   todos: "flo://todos-changed",
   projects: "flo://projects-changed",
   notes: "flo://notes-changed",
@@ -985,6 +1004,21 @@ export interface AgendaItem extends CalendarEvent {
   noteIds: string[];
   /** Flo is recording this meeting right now */
   recording: boolean;
+}
+
+/** A meeting's notes while they are being written: the text so far. */
+export interface NotesDraft {
+  noteId: string;
+  summary: string;
+}
+
+/** One step of writing a stopped meeting up. */
+export interface MeetingProgress {
+  noteId: string;
+  /** transcribing | speakers | polishing | notes | done */
+  stage: string;
+  /** clips still to transcribe (stage "transcribing") */
+  left: number;
 }
 
 /** A follow-up email written from a meeting's notes. A draft only: Flo never sends it. */

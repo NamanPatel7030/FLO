@@ -500,7 +500,8 @@ fn emit(st: &Shared, kind: &str, text: &str) {
 async fn act(st: &Shared, step: &Step, shot: &Shot) -> Result<(String, u64)> {
     match step {
         Step::OpenApp(name) => {
-            let n = name.clone();
+            // the model chose the name: letters, digits and . _ - + only (assistant::safe_app_name)
+            let n = crate::assistant::safe_app_name(name)?;
             tokio::task::spawn_blocking(move || platform::open_app(&n)).await??;
             emit(st, "step", &format!("Opening {name}"));
             Ok((format!("opened app {name}"), AFTER_NAV_MS))

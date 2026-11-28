@@ -536,6 +536,10 @@ pub fn remove_model_path(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
+        // and the compact copy Flo made of it (`compact_path`)
+        if let Some(copy) = compact_path(path) {
+            let _ = std::fs::remove_file(&copy);
+        }
         std::fs::remove_file(path)
     }
 }
@@ -1125,6 +1129,247 @@ pub fn real_hindi(t: &str) -> bool {
     plausible(t, "hi") && !is_degenerate(t) && hindi_word_share(t) >= HINDI_WORDS_MIN
 }
 
+// ── English + Hindi with the Hinglish model: one decode per clip ───────────
+//
+// Measured on an M4 Pro with the full-precision models (`stt_profile`): a decode with a clip-sized
+// window costs ~0.45 s, the 30 s window ~1.7 s for the encoder alone, and Hindi written in
+// Devanagari twice the decoder time of the same words in Roman letters. The classic "auto" path
+// (English decode, Hindi decode, a 30 s-window retry of either, then the Hinglish model) spent
+// 3–6 s on one clip and ran meetings at 0.94x real time. The Hinglish model writes English speech
+// as English and Hindi as Roman Hinglish in ONE decode and never translates, but it lower-cases
+// names and is fragile without its prompt; the general model writes the better English. So: the
+// model that matches the language of the previous clip decodes first, and the other one only
+// when that result isn't clearly its own language. No Devanagari decode, no 30 s window.
+
+/// The two models of the English + Hindi path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// the general Whisper model, decoding in English
+    General,
+    /// the Hinglish model
+    Hinglish,
+}
+
+/// The models a clip is decoded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lineup {
+    /// the general model's own language detection and decoders (`auto_guarded`): no Hinglish
+    /// model on disk, Hindi wanted in Devanagari, or languages besides English and Hindi
+    Classic,
+    /// the Hinglish model alone: the Hinglish language, Hindi meetings written in Hinglish, or a
+    /// computer that keeps one model loaded
+    Solo(PathBuf),
+    /// both, one decode each at most (`first_pass`, `settle`)
+    Duo { general: PathBuf, hinglish: PathBuf },
+}
+
+/// Is this file the Hinglish model?
+pub fn is_hinglish_model(model_file: &Path) -> bool {
+    spec(HINGLISH_MODEL).is_some_and(|m| model_file.file_name().and_then(|n| n.to_str()) == Some(m.file))
+}
+
+/// The models for a clip in `language` (Settings; "auto" picks among `auto_langs`) with Hindi
+/// written as `hindi`, for the chosen model file and `kept` models staying loaded at once.
+pub fn lineup(chosen: &Path, language: &str, auto_langs: &[String], hindi: HindiScript, kept: usize) -> Lineup {
+    let (Some(dir), Some(m)) = (chosen.parent(), spec(HINGLISH_MODEL)) else { return Lineup::Classic };
+    let hinglish = dir.join(m.file);
+    if hindi == HindiScript::Devanagari || !hinglish.exists() {
+        return Lineup::Classic;
+    }
+    match language {
+        HINGLISH => Lineup::Solo(hinglish),
+        "hi" if hindi == HindiScript::Hinglish => Lineup::Solo(hinglish),
+        "" | "auto" => {
+            let en_hi = auto_langs.iter().any(|l| l == "hi") && auto_langs.iter().all(|l| l == "en" || l == "hi");
+            if !en_hi {
+                return Lineup::Classic;
+            }
+            let chosen_hinglish = is_hinglish_model(chosen);
+            // the chosen model when it's a general Whisper model, else the best one on disk
+            let general_chosen = !chosen_hinglish && onnx_family(chosen).is_none() && model_hears(chosen, "hi", &[]) && chosen.exists();
+            let general = if general_chosen { Some(chosen.to_path_buf()) } else { FALLBACK_MODELS.iter().filter_map(|id| spec(id)).map(|m| dir.join(m.file)).find(|p| p.exists()) };
+            match general {
+                Some(general) if kept >= 2 => Lineup::Duo { general, hinglish },
+                // one model at a time: the Hinglish model when that's the one picked, else as before
+                _ if chosen_hinglish => Lineup::Solo(hinglish),
+                _ => Lineup::Classic,
+            }
+        }
+        _ => Lineup::Classic,
+    }
+}
+
+/// Which model decodes a clip first: the one for the language of the previous clip (`previous`:
+/// the last dictation, or the meeting track's recent language); with nothing to go on, the
+/// Hinglish model when that is the model the user picked. Steady speech in one language costs one
+/// decode per clip; the second model only runs where the language changes or the first is unsure.
+pub fn first_pass(previous: Option<&str>, chosen_hinglish: bool) -> Pass {
+    match previous {
+        Some("hi") | Some(HINGLISH) | Some("gu") => Pass::Hinglish,
+        Some(_) => Pass::General,
+        None if chosen_hinglish => Pass::Hinglish,
+        None => Pass::General,
+    }
+}
+
+/// Letters of a writing system neither model writes for English or Hindi speech (Hangul, CJK,
+/// Cyrillic, Greek, Arabic…): the mark of a decode that fell apart ("to카�Q exit, 일본").
+pub fn has_foreign_script(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphabetic() && !c.is_ascii() && !('\u{00C0}'..='\u{024F}').contains(&c) && !('\u{0900}'..='\u{097F}').contains(&c) && !('\u{0A80}'..='\u{0AFF}').contains(&c))
+}
+
+/// A transcript worth keeping for a `secs`-long clip: words, no loop, no stock phrase for silence
+/// (`is_hallucination`, which includes the Hinglish model's "nan"), no stray scripts, and not just
+/// a few letters for a long clip (a decode that stopped after the first words).
+pub fn usable(text: &str, secs: f32) -> bool {
+    let t = text.trim();
+    let letters = t.chars().filter(|c| c.is_alphanumeric()).count() as f32;
+    !t.is_empty() && !is_hallucination(t, secs) && !is_degenerate(t) && !has_foreign_script(t) && !(secs >= 4.0 && letters < secs * 3.0)
+}
+
+/// The general model's English decode settles the clip: the detector is near certain of English
+/// (`MEET_EN_SURE`) and nothing about the text says Hindi (`english_in_doubt`).
+pub fn english_for_sure(text: &str, confidence: f32, p_en: f32, secs: f32) -> bool {
+    p_en >= MEET_EN_SURE && usable(text, secs) && plausible(text, "en") && !english_in_doubt(text, confidence, secs)
+}
+
+/// The Hinglish model's decode settles the clip: it heard Hindi (Hindi words in Roman letters, or
+/// Devanagari). Plain English from it means English speech, which the general model writes better.
+pub fn hinglish_for_sure(text: &str, secs: f32) -> bool {
+    usable(text, secs) && heard_hindi(text)
+}
+
+/// Hindi in a transcript: Hindi words in Roman letters or anything in Devanagari.
+pub fn heard_hindi(text: &str) -> bool {
+    crate::hinglish::looks_hinglish(text) || crate::hinglish::has_devanagari(text)
+}
+
+/// Do two transcripts of one clip say the same thing? Letters and digits only, so spacing, case
+/// and punctuation don't count ("in box" / "inbox", "raahul" / "Rahul"). A translation shares
+/// almost nothing with the transcript it translates.
+pub fn same_words(a: &str, b: &str) -> bool {
+    let key = |s: &str| -> Vec<char> { s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).take(600).collect() };
+    let (a, b) = (key(a), key(b));
+    let longest = a.len().max(b.len());
+    longest > 0 && crate::hinglish::edit_distance(&a, &b) * 5 <= longest * 2
+}
+
+/// Both models decoded the clip: whose transcript is kept, and the language spoken. The Hinglish
+/// model never translates, so when the general model's English says something else, the speech
+/// wasn't English and its text is a translation ("Let's go." for "Chalo."). When they agree it
+/// was English, and the general model's spelling of it is the better one.
+pub fn settle(general: &str, hinglish: &str, secs: f32) -> (Pass, &'static str) {
+    let g = usable(general, secs) && plausible(general, "en");
+    let h = usable(hinglish, secs);
+    match (g, h) {
+        (_, false) => (Pass::General, "en"),
+        (false, true) => (Pass::Hinglish, if heard_hindi(hinglish) { "hi" } else { "en" }),
+        (true, true) if heard_hindi(hinglish) || !same_words(general, hinglish) => (Pass::Hinglish, "hi"),
+        (true, true) => (Pass::General, "en"),
+    }
+}
+
+/// The user's own words in a transcript, spelled the way they wrote them: the Hinglish model
+/// lower-cases names ("priya", "slack") even with them in its prompt. `prompt` starts with the
+/// dictionary list (`dictation::stt_prompt`: "Flo, Priya, Rahul. previous sentence"); a word of
+/// that list found in the text in another case gets the list's case. Whole words only.
+pub fn restore_case(text: &str, prompt: &str) -> String {
+    let list = prompt.split(['.', '?', '!']).next().unwrap_or_default();
+    if !list.contains(',') {
+        return text.to_string();
+    }
+    let names: Vec<&str> = list.split(',').map(str::trim).filter(|w| !w.is_empty() && !w.contains(' ') && w.chars().any(char::is_uppercase)).collect();
+    if names.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        match names.iter().find(|n| n.eq_ignore_ascii_case(word) && **n != word.as_str()) {
+            Some(n) => out.push_str(n),
+            None => out.push_str(word),
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// The Hinglish model's prompt: the Romanized example that keeps it in Roman letters (without it
+/// the clip-sized window often decodes to nothing), then the user's words and the previous
+/// sentence when they are in Roman letters.
+pub fn hinglish_prompt(prompt: &str) -> String {
+    let rest = prompt_for("en", prompt);
+    if rest.is_empty() {
+        HINGLISH_PROMPT.to_string()
+    } else {
+        format!("{HINGLISH_PROMPT} {rest}")
+    }
+}
+
+/// The user's dictionary at the start of a prompt (`dictation::stt_prompt`: "Flo, Priya, Rahul.
+/// previous sentence"), without the sentence that follows; empty when the prompt has no list.
+pub fn dictionary_only(prompt: &str) -> &str {
+    let end = prompt.find(['.', '?', '!']).map_or(prompt.len(), |i| i + 1);
+    let first = &prompt[..end];
+    let list = first.contains(',') && first.split(',').all(|item| item.split_whitespace().count() <= 3);
+    if list {
+        first
+    } else {
+        ""
+    }
+}
+
+/// Did the decoder write out the sentence it was given as context instead of the audio? Whisper
+/// does that now and then on a clip cut in mid-sentence ("Doosri baat yeh hai ki" followed by the
+/// whole previous sentence again). Six words in a row from the context are the mark; the clip is
+/// then decoded again without the context.
+pub fn echoes_context(text: &str, prompt: &str) -> bool {
+    const RUN: usize = 6;
+    let context = norm_words(&prompt[dictionary_only(prompt).len()..]);
+    let said = norm_words(text);
+    if context.len() < RUN || said.len() < RUN {
+        return false;
+    }
+    said.windows(RUN).any(|w| context.windows(RUN).any(|c| c == w))
+}
+
+/// More words than this, decoded with confidence, are kept even when the voice-activity model
+/// heard no voice (`dropped_as_noise`).
+pub const NOISE_MAX_WORDS: usize = 8;
+
+/// Is a clip's text dropped because the voice-activity model heard no voice in it (`voice` is
+/// `Some(false)`)? That is how typing, a fan or a bump stop becoming "And I'll see you next
+/// time." A long sentence the speech model is sure of is kept all the same: sentences made up
+/// from noise are short or unsure, and dropping a real dictation is the worse mistake. With no
+/// verdict (`None`: the model isn't built in or couldn't run) nothing is dropped.
+pub fn dropped_as_noise(voice: Option<bool>, text: &str, confidence: f32) -> bool {
+    voice == Some(false) && !(text.split_whitespace().count() > NOISE_MAX_WORDS && confidence >= 0.8)
+}
+
+/// Does a transcript say the same eight or more words twice? Seen in the benchmark from one
+/// decode of an 8 s Hindi clip: two sentences, then both again ("… launch hoga. Doosri baat yeh
+/// hai ki teen baaton par charcha ki. … launch hoga."), with full confidence, so neither
+/// `is_degenerate` nor the confidence check sees it. People rarely repeat that much in one
+/// breath, so the clip is decoded once more with a wider window and that line is kept when it
+/// doesn't repeat (when it does too, it was said twice).
+pub fn repeats_itself(text: &str) -> bool {
+    const RUN: usize = 8;
+    let w = norm_words(text);
+    if w.len() < 2 * RUN {
+        return false;
+    }
+    (0..=w.len() - 2 * RUN).any(|i| (i + RUN..=w.len() - RUN).any(|j| w[i..i + RUN] == w[j..j + RUN]))
+}
+
 /// Softmax of language logits over the candidates: each language's share of the probability.
 pub fn lang_probs(scored: &[(String, f32)]) -> Vec<(String, f32)> {
     let max = scored.iter().map(|(_, l)| *l).filter(|l| l.is_finite()).fold(f32::NEG_INFINITY, f32::max);
@@ -1223,8 +1468,13 @@ pub fn is_hallucination(text: &str, seconds: f32) -> bool {
         "thank you.", "thanks for watching!", "thank you for watching.", "you", "bye.", "[blank_audio]",
         "[music]", "(music)", "subtitles by the amara.org community", "[silence]", ".",
     ];
+    // what the models write for sound without words, whatever the clip's length: the Hinglish
+    // model's "nan", bracketed sound tags, music notes, a lone punctuation mark
+    const NEVER_SPEECH: &[&str] = &["nan", "nan.", "[blank_audio]", "[ silence ]", "(silence)", "[noise]", "(noise)", "[inaudible]", "♪", "♪♪", "...", "*"];
+    // more stock phrases for near-silence, seen on quiet microphones
+    const H2: &[&str] = &["thank you very much.", "thanks for watching.", "thank you for watching!", "please subscribe.", "bye-bye.", "you.", "thank you"];
     let t = text.trim().to_lowercase();
-    t.is_empty() || (seconds < 3.0 && H.contains(&t.as_str())) || t == "[blank_audio]"
+    t.is_empty() || NEVER_SPEECH.contains(&t.as_str()) || (seconds < 3.0 && (H.contains(&t.as_str()) || H2.contains(&t.as_str())))
 }
 
 /// Free the model's RAM (~0.6–1.6 GB) after this long without dictation (Settings → Voice,
@@ -1275,6 +1525,9 @@ impl DecodeOpts {
     pub const FAST: Self = Self { clip_ctx: true, audio_ctx: 0, fallback: true, cap_tokens: true, single_segment: true, no_timestamps: true };
     /// the full 30 s window, used when the fast pass isn't trusted (WER 0.40 in the benchmark)
     pub const ACCURATE: Self = Self { clip_ctx: false, audio_ctx: 0, fallback: true, cap_tokens: true, single_segment: true, no_timestamps: true };
+    /// a 15 s window: the retry when a clip-sized decode came back unusable. On the Hinglish model
+    /// it is as accurate as the full window (`stt_profile`) at under half its encoder time.
+    pub const WIDE: Self = Self { clip_ctx: false, audio_ctx: 768, fallback: true, cap_tokens: true, single_segment: true, no_timestamps: true };
     /// Whisper's defaults: 30 s window, timestamps, temperature fallback
     pub const SAFE: Self = Self { clip_ctx: false, audio_ctx: 0, fallback: true, cap_tokens: false, single_segment: false, no_timestamps: false };
 }
@@ -1284,6 +1537,102 @@ impl DecodeOpts {
 pub fn max_tokens_for(secs: f32, lang: &str) -> i32 {
     let per_sec = if lang == "en" { 8.0 } else { 20.0 };
     ((secs * per_sec) as i32 + 24).min(224)
+}
+
+// ── Compact copies of full-precision models ─────────────────────────────────
+//
+// The Hinglish model only exists in full precision (f16, 1.6 GB; converted on this computer from
+// the Hugging Face file), and people who picked "Large v3 Turbo" in full precision have another
+// 1.6 GB one. Measured on an M4 Pro (`stt_profile`, `dictation_bench`): the 5-bit copy
+// (`ggml_convert::quantize_q5_0`, byte for byte whisper.cpp's own Q5_0 file) decodes as fast and
+// as accurately, takes 0.8 GB of memory instead of 1.7 GB, and loads from disk in 0.4 s instead
+// of 2–6 s, which is the wait after the model was unloaded for being idle. So Flo makes that copy
+// once, in the background, and loads it from then on. The downloaded model stays where it is.
+
+/// Where the compact copy of `model_file` lives: a hidden file beside it.
+pub fn compact_path(model_file: &Path) -> Option<PathBuf> {
+    let (dir, stem) = (model_file.parent()?, model_file.file_stem()?.to_str()?);
+    Some(dir.join(format!(".{stem}-q5_0.bin")))
+}
+
+/// The file to load for a model: its compact copy when there is a complete one that isn't older
+/// than the model (a model downloaded again gets a new copy), else the model itself.
+pub fn file_to_load(model_file: &Path) -> PathBuf {
+    let copy = || -> Option<PathBuf> {
+        let copy = compact_path(model_file)?;
+        if crate::ggml_convert::file_type(&copy)? != crate::ggml_convert::FTYPE_Q5_0 {
+            return None;
+        }
+        let (model, made) = (model_file.metadata().ok()?.modified().ok()?, copy.metadata().ok()?.modified().ok()?);
+        (made >= model).then_some(copy)
+    };
+    copy().unwrap_or_else(|| model_file.to_path_buf())
+}
+
+/// Models smaller than this stay as they are: nothing to gain.
+pub const COMPACT_MIN_BYTES: u64 = 1 << 30;
+/// Free disk space needed before a compact copy (0.6 GB) is made.
+pub const COMPACT_FREE_GB: f64 = 3.0;
+
+/// Should a compact copy be made? Only of a large full-precision whisper.cpp model (`file_type`
+/// 1 = f16) that has none yet, with room on the disk (unknown free space counts as room).
+pub fn needs_compact(file_type: Option<i32>, bytes: u64, has_copy: bool, free_gb: Option<f64>) -> bool {
+    file_type == Some(1) && bytes >= COMPACT_MIN_BYTES && !has_copy && free_gb.is_none_or(|gb| gb >= COMPACT_FREE_GB)
+}
+
+/// Read a whisper.cpp model from disk (1–6 s for a 1.6 GB file).
+#[cfg(feature = "local-stt")]
+fn load_context(path: &str, flash_attn: bool) -> Result<Arc<whisper_rs::WhisperContext>> {
+    let mut cp = whisper_rs::WhisperContextParameters::default();
+    // flash attention: faster decoding on Metal (no word-level DTW needed for dictation)
+    cp.flash_attn(flash_attn);
+    Ok(Arc::new(whisper_rs::WhisperContext::new_with_params(path, cp).map_err(|e| anyhow!("load model: {e:?}"))?))
+}
+
+/// A model's short name for the log line ("hinglish-apex", "large-v3-turbo").
+pub fn model_nick(model_file: &Path) -> String {
+    let name = model_file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    MODELS.iter().find(|m| m.file == name).map(|m| m.id.to_string()).unwrap_or_else(|| name.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+}
+
+/// What one clip cost, collected on the thread that decodes it and written as one INFO line
+/// (`LocalWhisper::log_clip`): the audio after the front end, and every decode.
+mod cliplog {
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub struct Clip {
+        pub secs: f32,
+        pub level_db: f32,
+        pub gain: f32,
+        /// one entry per decode: model, language, encoder window, ms, confidence
+        pub passes: Vec<String>,
+    }
+
+    thread_local! {
+        static CLIP: RefCell<Clip> = RefCell::new(Clip::default());
+    }
+
+    pub fn front(secs: f32, level_db: f32, gain: f32) {
+        CLIP.with(|c| {
+            let mut c = c.borrow_mut();
+            (c.secs, c.level_db, c.gain) = (secs, level_db, gain);
+        });
+    }
+
+    pub fn pass(p: String) {
+        CLIP.with(|c| {
+            let mut c = c.borrow_mut();
+            // a caller that never collects (a benchmark calling the decoder directly) can't grow it
+            if c.passes.len() < 16 {
+                c.passes.push(p);
+            }
+        });
+    }
+
+    pub fn take() -> Clip {
+        CLIP.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
 }
 
 #[derive(Default)]
@@ -1302,12 +1651,28 @@ pub struct LocalWhisper {
     last_lang: Mutex<String>,
     /// clips the fast decoder lost (re-decoded with the safe one) — diagnostics / benchmark
     pub fast_retries: std::sync::atomic::AtomicU32,
+    /// whisper.cpp passes run so far (the benchmark's "decodes per clip")
+    pub decodes: std::sync::atomic::AtomicU32,
+    /// benchmark knob: always take the classic path (`Lineup::Classic`), the pipeline before the
+    /// one-decode English + Hindi path, for before/after numbers
+    pub classic: std::sync::atomic::AtomicBool,
+    /// benchmark knob: no voice-activity check (`has_voice`)
+    pub no_vad: std::sync::atomic::AtomicBool,
+    /// compact copies are being made right now (`compact_in_background`)
+    compacting: std::sync::atomic::AtomicBool,
     /// benchmark knobs: skip the input gain normalization; beam size (0/1 = greedy)
     no_normalize: std::sync::atomic::AtomicBool,
     beam: std::sync::atomic::AtomicU32,
     /// loaded models, most recently used first (`models_kept` of them)
     #[cfg(feature = "local-stt")]
-    ctx: Mutex<Vec<(String, Arc<whisper_rs::WhisperContext>)>>,
+    ctx: Arc<Mutex<Vec<(String, Arc<whisper_rs::WhisperContext>)>>>,
+    /// models being read from disk right now (a clip that needs one waits for it instead of
+    /// loading a second copy), and a counter that `unload` bumps so a load that finishes after
+    /// it doesn't put the model back
+    #[cfg(feature = "local-stt")]
+    loading: Arc<Mutex<Vec<String>>>,
+    #[cfg(feature = "local-stt")]
+    unloads: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(not(feature = "local-stt"))]
     _p: Mutex<Option<Arc<()>>>,
     /// the ONNX engines (Parakeet, Qwen3-ASR); a model folder goes here instead of whisper.cpp
@@ -1359,7 +1724,22 @@ pub fn route_model(chosen: &Path, language: &str, auto_langs: &[String]) -> Opti
 /// loaded a model the clip never used and left the real one to a cold load on every request (or,
 /// on a Mac that keeps one model, each evicting the other). With room for two models the Hinglish
 /// one stays loaded too, for the second pass over Hindi speech.
-pub fn warm_targets(chosen: &Path, language: &str, auto_langs: &[String], kept: usize) -> Vec<PathBuf> {
+///
+/// With the Hinglish model next to a general one (`lineup`), both are warmed: either may decode
+/// the next clip, and a model that isn't loaded costs a 3–6 s cold load in the middle of it. Both
+/// stay loaded, so here the order is the other way round: the model that decodes first
+/// (`first_pass` for `previous`, the language of the last dictation) is loaded first.
+pub fn warm_targets(chosen: &Path, language: &str, auto_langs: &[String], hindi: HindiScript, previous: Option<&str>, kept: usize) -> Vec<PathBuf> {
+    match lineup(chosen, language, auto_langs, hindi, kept) {
+        Lineup::Solo(h) => return vec![h],
+        Lineup::Duo { general, hinglish } => {
+            return match first_pass(previous, is_hinglish_model(chosen)) {
+                Pass::Hinglish => vec![hinglish, general],
+                Pass::General => vec![general, hinglish],
+            }
+        }
+        Lineup::Classic => {}
+    }
     let routed = if onnx_family(chosen).is_some() || needs_routing(chosen, language) {
         route_model(chosen, language, auto_langs)
     } else {
@@ -1383,10 +1763,15 @@ pub fn warm_targets(chosen: &Path, language: &str, auto_langs: &[String], kept: 
 pub fn warm_in_background(w: Arc<LocalWhisper>, models_dir: &Path, s: &crate::model::Settings) {
     let Some(path) = model_path(models_dir, &s.stt_model) else { return };
     let (lang, langs) = (s.language.clone(), allowed_languages(&s.auto_languages));
+    let hindi = dictation_script(&lang, HindiScript::from_setting(&s.dictation_hindi));
     tauri::async_runtime::spawn_blocking(move || {
-        for p in warm_targets(&path, &lang, &langs, models_kept()) {
-            w.warm(&p);
+        let previous = w.detected_lang();
+        let targets = warm_targets(&path, &lang, &langs, hindi, previous.as_deref(), models_kept());
+        for p in &targets {
+            w.warm(p);
         }
+        #[cfg(feature = "local-stt")]
+        w.compact_in_background(targets);
     });
 }
 
@@ -1431,6 +1816,7 @@ impl LocalWhisper {
     pub fn unload(&self) {
         #[cfg(feature = "local-stt")]
         {
+            self.unloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if !std::mem::take(&mut *self.ctx.lock()).is_empty() {
                 log::info!("unloaded speech model");
             }
@@ -1438,6 +1824,8 @@ impl LocalWhisper {
         if self.onnx.unload() {
             log::info!("unloaded onnx speech model");
         }
+        #[cfg(all(target_os = "macos", feature = "diarize"))]
+        crate::asr_onnx::vad::unload();
         *self.last_used.lock() = None;
     }
 
@@ -1447,6 +1835,7 @@ impl LocalWhisper {
         if idle {
             #[cfg(feature = "local-stt")]
             {
+                self.unloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if !std::mem::take(&mut *self.ctx.lock()).is_empty() {
                     log::info!("unloaded speech model after idle");
                 }
@@ -1454,6 +1843,8 @@ impl LocalWhisper {
             if self.onnx.unload() {
                 log::info!("unloaded onnx speech model after idle");
             }
+            #[cfg(all(target_os = "macos", feature = "diarize"))]
+            crate::asr_onnx::vad::unload();
             *self.last_used.lock() = None;
         }
     }
@@ -1461,34 +1852,145 @@ impl LocalWhisper {
     /// Load (or reuse) the model. Called on key press so it's ready by the time you release.
     #[cfg(feature = "local-stt")]
     fn context(&self, model_file: &Path) -> Result<Arc<whisper_rs::WhisperContext>> {
-        use whisper_rs::{WhisperContext, WhisperContextParameters};
         if !model_file.exists() {
             bail!("Speech model not downloaded yet. Open Settings → Voice and download it.");
         }
         *self.last_used.lock() = Some(std::time::Instant::now());
         let key = model_file.to_string_lossy().to_string();
-        let mut g = self.ctx.lock();
-        if let Some(i) = g.iter().position(|(k, _)| *k == key) {
-            let hit = g.remove(i);
-            let c = hit.1.clone();
-            g.insert(0, hit);
-            return Ok(c);
+        loop {
+            {
+                let mut g = self.ctx.lock();
+                if let Some(i) = g.iter().position(|(k, _)| *k == key) {
+                    let hit = g.remove(i);
+                    let c = hit.1.clone();
+                    g.insert(0, hit);
+                    return Ok(c);
+                }
+            }
+            // being loaded by another thread (the key-down warm-up, `preload`): wait for that
+            // copy. Locks are always taken `loading` first, then the list.
+            let mut l = self.loading.lock();
+            if !l.contains(&key) {
+                if self.ctx.lock().iter().any(|(k, _)| *k == key) {
+                    continue; // it finished loading in between
+                }
+                l.push(key.clone());
+                break;
+            }
+            drop(l);
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        let mut cp = WhisperContextParameters::default();
-        // flash attention: faster decoding on Metal (no word-level DTW needed for dictation)
-        cp.flash_attn(!self.baseline.load(std::sync::atomic::Ordering::Relaxed));
-        let c = Arc::new(WhisperContext::new_with_params(&key, cp).map_err(|e| anyhow!("load model: {e:?}"))?);
+        // read the file (its compact copy when Flo has made one) without holding the list: a clip
+        // for the other, loaded model goes ahead
+        let loaded = load_context(&file_to_load(model_file).to_string_lossy(), !self.baseline.load(std::sync::atomic::Ordering::Relaxed));
+        let mut l = self.loading.lock();
+        l.retain(|k| *k != key);
+        let c = loaded?;
+        let mut g = self.ctx.lock();
         g.insert(0, (key, c.clone()));
         g.truncate(models_kept());
         Ok(c)
     }
 
+    /// Start loading a model in the background unless it is loaded or loading: the second model
+    /// of the English + Hindi path, so the clip that needs it doesn't wait for a cold load. It
+    /// goes behind the model in use (never evicting it).
+    #[cfg(feature = "local-stt")]
+    pub fn preload(&self, model_file: &Path) {
+        let key = model_file.to_string_lossy().to_string();
+        {
+            let mut l = self.loading.lock();
+            if l.contains(&key) || self.ctx.lock().iter().any(|(k, _)| *k == key) || !model_file.exists() {
+                return;
+            }
+            l.push(key.clone());
+        }
+        let (list, loading, unloads) = (self.ctx.clone(), self.loading.clone(), self.unloads.clone());
+        let flash = !self.baseline.load(std::sync::atomic::Ordering::Relaxed);
+        let seen = unloads.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let loaded = load_context(&file_to_load(Path::new(&key)).to_string_lossy(), flash);
+            let mut l = loading.lock();
+            l.retain(|k| *k != key);
+            let mut g = list.lock();
+            match loaded {
+                Ok(c) if unloads.load(std::sync::atomic::Ordering::SeqCst) == seen => {
+                    log::info!("speech model {} ready in {} ms (loaded in the background)", model_nick(Path::new(&key)), t.elapsed().as_millis());
+                    let at = g.len().min(1);
+                    g.insert(at, (key, c));
+                    g.truncate(models_kept());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("speech model preload failed: {e}"),
+            }
+        });
+    }
+
+    /// Make the compact copy (`needs_compact`) of each of these models that should have one, one
+    /// after another on a background thread, each once no clip has been decoded for a few seconds
+    /// (never in the middle of a dictation or a meeting). A model that is in memory is then
+    /// swapped for its copy, which frees about a gigabyte.
+    #[cfg(feature = "local-stt")]
+    pub fn compact_in_background(self: &Arc<Self>, models: Vec<PathBuf>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let due = |m: &Path| {
+            let bytes = m.metadata().map(|d| d.len()).unwrap_or(0);
+            bytes >= COMPACT_MIN_BYTES && needs_compact(crate::ggml_convert::file_type(m), bytes, file_to_load(m) != m, m.parent().and_then(free_disk_gb))
+        };
+        let models: Vec<PathBuf> = models.into_iter().filter(|m| due(m)).collect();
+        if models.is_empty() || self.compacting.swap(true, SeqCst) {
+            return;
+        }
+        let w = self.clone();
+        std::thread::spawn(move || {
+            for m in models {
+                let Some(copy) = compact_path(&m) else { continue };
+                while w.last_used.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                let t = std::time::Instant::now();
+                match crate::ggml_convert::quantize_q5_0(&m, &copy) {
+                    Ok(_) => {
+                        log::info!("speech model {}: compact copy made in {} ms; it loads faster and uses about 1 GB less memory", model_nick(&m), t.elapsed().as_millis());
+                        w.swap_for_copy(&m);
+                    }
+                    Err(e) => log::warn!("speech model {}: no compact copy: {e}", model_nick(&m)),
+                }
+            }
+            w.compacting.store(false, SeqCst);
+        });
+    }
+
+    /// A model in memory is replaced by its compact copy (a 0.4 s load); clips being decoded keep
+    /// the one they started with. Nothing happens when the model isn't loaded.
+    #[cfg(feature = "local-stt")]
+    fn swap_for_copy(&self, model_file: &Path) {
+        let key = model_file.to_string_lossy().to_string();
+        let copy = file_to_load(model_file);
+        if copy == model_file || !self.has_model(model_file) {
+            return;
+        }
+        let seen = self.unloads.load(std::sync::atomic::Ordering::SeqCst);
+        match load_context(&copy.to_string_lossy(), !self.baseline.load(std::sync::atomic::Ordering::Relaxed)) {
+            Ok(c) => {
+                let mut g = self.ctx.lock();
+                if self.unloads.load(std::sync::atomic::Ordering::SeqCst) == seen {
+                    if let Some(slot) = g.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 = c;
+                    }
+                }
+            }
+            Err(e) => log::warn!("speech model {}: the compact copy didn't load: {e}", model_nick(model_file)),
+        }
+    }
+
     #[cfg(feature = "local-stt")]
     pub fn warm(&self, model_file: &Path) {
         let t = std::time::Instant::now();
-        let was_loaded = self.is_loaded();
+        let was_loaded = if onnx_family(model_file).is_some() { self.onnx.is_loaded() } else { self.has_model(model_file) };
         if self.load(model_file).is_ok() {
-            log::info!("speech model ready in {} ms ({})", t.elapsed().as_millis(), if was_loaded { "warm" } else { "cold load" });
+            log::info!("speech model {} ready in {} ms ({})", model_nick(model_file), t.elapsed().as_millis(), if was_loaded { "warm" } else { "cold load" });
         }
     }
 
@@ -1562,28 +2064,47 @@ impl LocalWhisper {
     /// engine remembers, which stays untouched: meeting notes keep one per track. Returns the text
     /// and the language it was written in (no Hinglish rendering: see `meeting_clip`).
     pub fn dictate_hinted(&self, model_file: &Path, samples: &[f32], language: &str, prompt: &str, sticky: Option<&str>) -> Result<(String, String)> {
-        let trimmed = audio::trim_silence(samples);
-        let level = audio::speech_level(&trimmed);
-        let (audio_in, gain) = if self.no_normalize.load(std::sync::atomic::Ordering::Relaxed) { (trimmed, 1.0) } else { audio::normalize_speech(&trimmed) };
-        let t = std::time::Instant::now();
+        let audio_in = self.front_end(samples);
         let r = self.transcribe_hinted(model_file, &audio_in, language, prompt, sticky);
-        // what a report needs to be diagnosable, never the words themselves (those only at debug)
-        let model = model_file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        log::info!(
-            "dictate: model={model} lang={language}→{} audio={:.1}s (of {:.1}s) speech={:.0} dBFS gain={:.1}x decode={} ms conf={:.2} prompt={} chars",
-            self.last_lang.lock().clone(),
-            audio_in.len() as f32 / audio::TARGET_RATE as f32,
-            samples.len() as f32 / audio::TARGET_RATE as f32,
-            audio::dbfs(level),
-            gain,
-            t.elapsed().as_millis(),
-            self.last_timing.lock().confidence,
-            prompt.chars().count(),
-        );
         if let Ok((text, _)) = &r {
             log::debug!("dictate text: {text}");
         }
         r
+    }
+
+    /// The audio front end every on-device clip goes through: leading and trailing silence
+    /// trimmed (`audio::trim_silence`), a soft or distant voice brought up to a normal level
+    /// (`audio::normalize_speech`). Notes the clip's length, level and gain for its log line.
+    fn front_end(&self, samples: &[f32]) -> Vec<f32> {
+        let trimmed = audio::trim_silence(samples);
+        let level = audio::speech_level(&trimmed);
+        let (audio_in, gain) = if self.no_normalize.load(std::sync::atomic::Ordering::Relaxed) { (trimmed, 1.0) } else { audio::normalize_speech(&trimmed) };
+        cliplog::front(audio_in.len() as f32 / audio::TARGET_RATE as f32, audio::dbfs(level), gain);
+        audio_in
+    }
+
+    /// The one INFO line per clip: what a report needs to be diagnosable (how many decodes, with
+    /// which model and window, how long each took), never the words themselves.
+    fn log_clip(&self, language: &str, out_lang: &str, samples: &[f32], prompt: &str, started: std::time::Instant, voice: &str) {
+        let c = cliplog::take();
+        let line = format!(
+            "stt clip: lang={language}→{out_lang} audio={:.1}s (of {:.1}s) speech={:.0} dBFS gain={:.1}x voice={voice} decodes={} [{}] total={} ms conf={:.2} prompt={} chars",
+            c.secs,
+            samples.len() as f32 / audio::TARGET_RATE as f32,
+            c.level_db,
+            c.gain,
+            c.passes.len(),
+            c.passes.join("; "),
+            started.elapsed().as_millis(),
+            self.last_timing.lock().confidence,
+            prompt.chars().count(),
+        );
+        // FLO_STT_TRACE=1 (benchmarks, which have no logger): the same line on stderr
+        #[cfg(test)]
+        if std::env::var_os("FLO_STT_TRACE").is_some() {
+            eprintln!("{line}");
+        }
+        log::info!("{line}");
     }
 
     /// Transcribe a clip, with the language of the last "auto" clip as the tie-breaker (and
@@ -1591,6 +2112,7 @@ impl LocalWhisper {
     pub fn transcribe(&self, model_file: &Path, samples: &[f32], language: &str, prompt: &str) -> Result<String> {
         let sticky = self.detected.lock().clone();
         let (text, lang) = self.transcribe_hinted(model_file, samples, language, prompt, sticky.as_deref())?;
+        cliplog::take();
         if matches!(language, "" | "auto") {
             *self.detected.lock() = Some(lang);
         }
@@ -1612,7 +2134,80 @@ impl LocalWhisper {
     /// by the Hinglish model when it's downloaded (`HindiScript::Hinglish`; otherwise
     /// `meetpipe::render_hindi` transliterates), or translated by a decode in English
     /// (`HindiScript::English`, meetings only). `preview` (live partials) skips the second decode.
+    ///
+    /// People who speak English and Hindi and have the Hinglish model get the short path instead
+    /// (`lineup`, `clip_en_hi`): one decode per clip, a second one only where the language changes.
     pub fn meeting_clip(&self, model_file: &Path, samples: &[f32], language: &str, prompt: &str, hint: Option<&str>, hindi: HindiScript, preview: bool) -> Result<Heard> {
+        let started = std::time::Instant::now();
+        cliplog::take();
+        // the voice-activity model listens on another thread while the speech model decodes: no
+        // wait added, and a clip without a voice (typing, a fan, a bump) never becomes a sentence
+        // …and once it has said "no voice", the speech model stops trying harder (no second
+        // decode for a clip that will be dropped)
+        let silent = std::sync::atomic::AtomicBool::new(false);
+        let (r, voice, vad_ms) = std::thread::scope(|s| {
+            let v = s.spawn(|| {
+                let t = std::time::Instant::now();
+                let voice = self.has_voice(model_file, samples);
+                silent.store(voice == Some(false), std::sync::atomic::Ordering::Relaxed);
+                (voice, t.elapsed().as_millis())
+            });
+            let r = self.clip(model_file, samples, language, prompt, hint, hindi, preview, &silent);
+            let (voice, vad_ms) = v.join().unwrap_or((None, 0));
+            (r, voice, vad_ms)
+        });
+        let out_lang = r.as_ref().map(|h| h.lang.clone()).unwrap_or_else(|_| "error".into());
+        let voice_note = match voice {
+            Some(true) => format!("yes ({vad_ms} ms)"),
+            Some(false) => format!("no ({vad_ms} ms)"),
+            None => "unchecked".to_string(),
+        };
+        self.log_clip(language, &out_lang, samples, prompt, started, &voice_note);
+        if let Ok(h) = &r {
+            let confidence = self.last_timing.lock().confidence;
+            if dropped_as_noise(voice, &h.text, confidence) {
+                if !h.text.trim().is_empty() {
+                    log::info!("stt clip: no voice in it (voice-activity model); the speech model's text is dropped");
+                }
+                return Ok(Heard::default());
+            }
+            if voice == Some(false) {
+                log::info!("stt clip: the voice-activity model heard no voice, but the text is long and sure (conf {confidence:.2}); kept");
+            }
+        }
+        r
+    }
+
+    /// Does the voice-activity model hear a voice in this clip (`asr_onnx::vad`, after the same
+    /// front end the speech model gets)? None where it isn't built in: then nothing is dropped.
+    fn has_voice(&self, model_file: &Path, samples: &[f32]) -> Option<bool> {
+        #[cfg(all(target_os = "macos", feature = "diarize"))]
+        {
+            if self.no_vad.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let (audio_in, _) = audio::normalize_speech(&audio::trim_silence(samples));
+            crate::asr_onnx::vad::has_speech(model_file.parent()?, &audio_in)
+        }
+        #[cfg(not(all(target_os = "macos", feature = "diarize")))]
+        {
+            let _ = (model_file, samples);
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clip(&self, model_file: &Path, samples: &[f32], language: &str, prompt: &str, hint: Option<&str>, hindi: HindiScript, preview: bool, silent: &std::sync::atomic::AtomicBool) -> Result<Heard> {
+        let _ = silent;
+        // FLO_STT_CLASSIC=1 (tests only): the classic path, for the meeting simulator's before/after
+        #[cfg(feature = "local-stt")]
+        if !self.classic.load(std::sync::atomic::Ordering::Relaxed) && !(cfg!(test) && std::env::var_os("FLO_STT_CLASSIC").is_some()) {
+            let langs = self.auto_langs.lock().clone();
+            let models = lineup(model_file, language, &langs, hindi, models_kept());
+            if models != Lineup::Classic {
+                return self.clip_en_hi(&models, is_hinglish_model(model_file), samples, language, prompt, hint, hindi, preview, silent);
+            }
+        }
         let (raw, lang) = self.dictate_hinted(model_file, samples, language, prompt, hint)?;
         let heard = |text: String| Heard { text, lang: lang.clone(), raw: raw.clone() };
         if lang != "hi" || preview || hindi == HindiScript::Devanagari {
@@ -1633,6 +2228,127 @@ impl LocalWhisper {
             Some(t) if usable(&t) => heard(t.trim().to_string()),
             _ => heard(raw.clone()),
         })
+    }
+
+    /// A clip from someone who speaks English and Hindi, with the Hinglish model on disk
+    /// (`lineup`): the model for the language of the previous clip (`hint`) decodes first, in one
+    /// pass with a clip-sized window; the other model decodes only when that result isn't clearly
+    /// its own language, and `settle` picks between the two. English comes out as the general
+    /// model writes it, Hindi as Roman Hinglish, never translated (unless `hindi` asks for
+    /// English: then the general model's English decode of Hindi speech is the line). A live
+    /// `preview` is always one decode, and empty when that decode can't be trusted yet.
+    #[cfg(feature = "local-stt")]
+    #[allow(clippy::too_many_arguments)]
+    fn clip_en_hi(&self, models: &Lineup, chosen_hinglish: bool, samples: &[f32], language: &str, prompt: &str, hint: Option<&str>, hindi: HindiScript, preview: bool, silent: &std::sync::atomic::AtomicBool) -> Result<Heard> {
+        let t0 = std::time::Instant::now();
+        // the voice-activity model has heard the clip and found no voice in it (`meeting_clip`)
+        let no_voice = || silent.load(std::sync::atomic::Ordering::Relaxed);
+        let audio_in = self.front_end(samples);
+        let secs = audio_in.len() as f32 / audio::TARGET_RATE as f32;
+        // (text, confidence, the detector's share for English)
+        let general_pass = |g: &Path| -> Result<(String, f32, f32)> {
+            let ((mut text, mut conf), mut state) = self.decode_with(g, &audio_in, "en", &whisper_prompt("en", prompt), DecodeOpts::FAST)?;
+            if echoes_context(&text, prompt) {
+                // the previous sentence written out again: once more, without it
+                ((text, conf), state) = self.decode_with(g, &audio_in, "en", &whisper_prompt("en", dictionary_only(prompt)), DecodeOpts::FAST)?;
+            }
+            let cands = ["en".to_string(), "hi".to_string()];
+            let p_en = self.lang_probs_from_state(g, &mut state, &cands).iter().find(|(l, _)| l == "en").map(|(_, p)| *p).unwrap_or(0.0);
+            Ok((text, conf, p_en))
+        };
+        // the Hinglish model's line: names in the user's spelling, Hindi words as people type them
+        let tidy = |(t, c): (String, f32)| {
+            let t = restore_case(&t, prompt);
+            (if heard_hindi(&t) && !crate::hinglish::has_devanagari(&t) { crate::hinglish::colloquial(&t) } else { t }, c)
+        };
+        let hinglish_pass = |h: &Path| -> Result<(String, f32)> {
+            let mut p = hinglish_prompt(prompt);
+            let (mut fast, _) = self.decode_with(h, &audio_in, "en", &p, DecodeOpts::FAST)?;
+            if echoes_context(&fast.0, prompt) {
+                // the previous sentence written out again: once more, without it
+                p = hinglish_prompt(dictionary_only(prompt));
+                fast = self.decode_with(h, &audio_in, "en", &p, DecodeOpts::FAST)?.0;
+            }
+            let looped = repeats_itself(&fast.0);
+            if (usable(&fast.0, secs) && !looped) || preview || no_voice() {
+                return Ok(tidy(fast));
+            }
+            // nothing usable from the clip-sized window, or a stretch written twice: once more
+            // with a 15 s one
+            self.fast_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (wide, _) = self.decode_with(h, &audio_in, "en", &p, DecodeOpts::WIDE)?;
+            let better = if looped { usable(&wide.0, secs) && !repeats_itself(&wide.0) } else { usable(&wide.0, secs) || fast.0.trim().is_empty() };
+            Ok(tidy(if better { wide } else { fast }))
+        };
+        let fixed = match language {
+            "" | "auto" => None,
+            l => Some(l),
+        };
+
+        let spoken = |text: &str| if heard_hindi(text) { "hi" } else { "en" };
+        // (text, confidence, language, the general model's English decode if it ran)
+        let (text, conf, lang, english): (String, f32, String, Option<String>) = match models {
+            Lineup::Classic => bail!("no models for the English + Hindi path"),
+            Lineup::Solo(h) => {
+                let (t, c) = hinglish_pass(h)?;
+                let lang = fixed.unwrap_or_else(|| spoken(&t)).to_string();
+                (t, c, lang, None)
+            }
+            Lineup::Duo { general, hinglish } => {
+                // both models stay in memory: once the first has decoded, the other starts loading
+                // in the background if it isn't there yet (a clip that needs it waits for that load)
+                if first_pass(hint, chosen_hinglish) == Pass::General {
+                    let (g, gc, p_en) = general_pass(general)?;
+                    self.preload(hinglish);
+                    if english_for_sure(&g, gc, p_en, secs) {
+                        (g, gc, "en".into(), None)
+                    } else if preview {
+                        // maybe Hindi: an English line here could be a translation. No live
+                        // preview for this clip; the finished line gets the second decode.
+                        (String::new(), gc, String::new(), None)
+                    } else if no_voice() {
+                        // no voice in the clip: whatever this is gets dropped, no second decode
+                        (g, gc, "en".into(), None)
+                    } else {
+                        let (h, hc) = hinglish_pass(hinglish)?;
+                        match settle(&g, &h, secs) {
+                            (Pass::General, l) => (g, gc, l.into(), None),
+                            (Pass::Hinglish, l) => (h, hc, l.into(), Some(g)),
+                        }
+                    }
+                } else {
+                    let (h, hc) = hinglish_pass(hinglish)?;
+                    self.preload(general);
+                    if preview || hinglish_for_sure(&h, secs) || no_voice() {
+                        let lang = spoken(&h).to_string();
+                        (h, hc, lang, None)
+                    } else {
+                        let (g, gc, _) = general_pass(general)?;
+                        match settle(&g, &h, secs) {
+                            (Pass::General, l) => (g, gc, l.into(), None),
+                            (Pass::Hinglish, l) => (h, hc, l.into(), Some(g)),
+                        }
+                    }
+                }
+            }
+        };
+        let mut shown = text.trim().to_string();
+        // "Translate to English" (meeting notes): the general model's English decode of the clip
+        if hindi == HindiScript::English && lang == "hi" && !preview {
+            if let Lineup::Duo { general, .. } = models {
+                let en = match english {
+                    Some(e) => e,
+                    None => self.decode_with(general, &audio_in, "en", "", DecodeOpts::FAST)?.0 .0,
+                };
+                if usable(&en, secs) && plausible(&en, "en") {
+                    shown = en.trim().to_string();
+                }
+            }
+        }
+        *self.last_lang.lock() = lang.clone();
+        *self.last_timing.lock() = DecodeTiming { total_ms: t0.elapsed().as_millis(), confidence: conf, ..Default::default() };
+        log::debug!("dictate text: {shown}");
+        Ok(Heard { raw: shown.clone(), text: shown, lang })
     }
 
     /// Transcribe a clip.
@@ -1657,7 +2373,7 @@ impl LocalWhisper {
             let langs = self.auto_langs.lock().clone();
             match route_model(model_file, language, &langs) {
                 Some(p) if p.as_path() != model_file => {
-                    log::info!("stt: {} can't hear {language}; using {}", model_file.display(), p.display());
+                    log::debug!("stt: {} can't hear {language}; using {}", model_file.display(), p.display());
                     return self.transcribe_hinted(&p, samples, language, prompt, sticky);
                 }
                 Some(_) => {
@@ -1672,7 +2388,7 @@ impl LocalWhisper {
         let mut timing = DecodeTiming::default();
         let lang_in = if language.is_empty() { "auto" } else { language };
         let (text, confidence, out_lang) = if lang_in == HINGLISH {
-            let p = if prompt.is_empty() { HINGLISH_PROMPT.to_string() } else { format!("{HINGLISH_PROMPT} {}", prompt_for("en", prompt)) };
+            let p = hinglish_prompt(prompt);
             *self.last_lang.lock() = HINGLISH.into();
             let (text, conf) = self.decode_checked(model_file, samples, "en", &p, ACCEPT)?.0;
             (text, conf, HINGLISH.to_string())
@@ -1689,7 +2405,7 @@ impl LocalWhisper {
         timing.total_ms = t0.elapsed().as_millis();
         timing.confidence = confidence;
         *self.last_timing.lock() = timing;
-        log::info!(
+        log::debug!(
             "stt: {} ms (detect {} ms) lang={} conf={:.2}",
             timing.total_ms,
             timing.detect_ms,
@@ -1810,7 +2526,7 @@ impl LocalWhisper {
     /// The full 30 s encoder window Whisper was trained on.
     #[cfg(feature = "local-stt")]
     fn decode_accurate(&self, model_file: &Path, samples: &[f32], lang: &str, prompt: &str) -> Result<(String, f32)> {
-        log::info!("stt: fast decode not trusted; decoding with the full window");
+        log::debug!("stt: fast decode not trusted; decoding with the full window");
         self.fast_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.decode_with(model_file, samples, lang, prompt, DecodeOpts::ACCURATE)?.0)
     }
@@ -1882,7 +2598,12 @@ impl LocalWhisper {
     #[cfg(feature = "local-stt")]
     fn decode_with(&self, model_file: &Path, samples: &[f32], lang: &str, prompt: &str, o: DecodeOpts) -> Result<((String, f32), whisper_rs::WhisperState)> {
         use whisper_rs::{FullParams, SamplingStrategy};
+        let started = std::time::Instant::now();
+        let was_loaded = self.has_model(model_file);
         let ctx = self.context(model_file)?;
+        let load_ms = started.elapsed().as_millis();
+        // a fresh state for every decode: one that last ran a larger window decodes garbage on a
+        // smaller one (`stt_profile`), and creating it costs ~50 ms
         let mut state = ctx.create_state().map_err(|e| anyhow!("{e:?}"))?;
         let buf = padded(samples);
         let secs = samples.len() as f32 / audio::TARGET_RATE as f32;
@@ -1903,10 +2624,13 @@ impl LocalWhisper {
         if short && o.single_segment {
             p.set_single_segment(true);
         }
+        let mut window = 1500;
         if short && o.clip_ctx {
-            p.set_audio_ctx(audio_ctx_for(secs));
+            window = audio_ctx_for(secs);
+            p.set_audio_ctx(window);
         } else if o.audio_ctx > 0 && secs + 1.0 < o.audio_ctx as f32 / 50.0 {
-            p.set_audio_ctx(o.audio_ctx);
+            window = o.audio_ctx;
+            p.set_audio_ctx(window);
         }
         if !o.fallback {
             p.set_temperature_inc(0.0);
@@ -1939,7 +2663,22 @@ impl LocalWhisper {
                 }
             }
         }
-        Ok(((collapse_loops(&out), mean_confidence(&probs)), state))
+        let conf = mean_confidence(&probs);
+        self.decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cliplog::pass(format!(
+            "{} {lang} w{window} {} ms conf {conf:.2}{}",
+            model_nick(model_file),
+            started.elapsed().as_millis(),
+            if was_loaded { String::new() } else { format!(" (cold load {load_ms} ms)") }
+        ));
+        Ok(((collapse_loops(&out), conf), state))
+    }
+
+    /// Is this model in memory right now?
+    #[cfg(feature = "local-stt")]
+    pub fn has_model(&self, model_file: &Path) -> bool {
+        let key = model_file.to_string_lossy();
+        self.ctx.lock().iter().any(|(k, _)| *k == key)
     }
 
     /// A clip through an ONNX engine (`asr_onnx`): one pass, no prompt (these models take none),
@@ -2764,19 +3503,241 @@ mod tests {
         let apex = d.join("ggml-hinglish-apex.bin");
         let turbo = d.join("ggml-large-v3-turbo.bin");
         let auto = vec!["en".to_string(), "hi".to_string()];
-        // the user's case: Hinglish model chosen, language Auto → Auto clips go to turbo
-        assert_eq!(warm_targets(&apex, "auto", &auto, 1), vec![turbo.clone()], "one model kept: only the one that decodes");
-        assert_eq!(warm_targets(&apex, "auto", &auto, 2), vec![apex.clone(), turbo.clone()], "two kept: turbo last (most recent)");
+        use HindiScript::{Devanagari, Hinglish};
+        // the user's case: Hinglish model chosen, language Auto, Hindi typed as Hinglish. Either
+        // model may decode the next clip, so both are warmed, the one that decodes first first
+        assert_eq!(warm_targets(&apex, "auto", &auto, Hinglish, None, 2), vec![apex.clone(), turbo.clone()]);
+        assert_eq!(warm_targets(&apex, "auto", &auto, Hinglish, Some("hi"), 2), vec![apex.clone(), turbo.clone()]);
+        assert_eq!(warm_targets(&apex, "auto", &auto, Hinglish, Some("en"), 2), vec![turbo.clone(), apex.clone()], "the last dictation was English");
+        // a computer that keeps one model: the Hinglish model alone decodes (never two that evict each other)
+        assert_eq!(warm_targets(&apex, "auto", &auto, Hinglish, None, 1), vec![apex.clone()]);
         // Hinglish chosen as the language: the Hinglish model decodes it
-        assert_eq!(warm_targets(&apex, HINGLISH, &auto, 1), vec![apex.clone()]);
-        // a general model chosen: that one
-        assert_eq!(warm_targets(&turbo, "en", &auto, 1), vec![turbo.clone()]);
-        assert_eq!(warm_targets(&turbo, "auto", &auto, 2), vec![apex.clone(), turbo.clone()]);
-        // nothing that can hear Auto downloaded: nothing to warm (the clip will say so)
+        assert_eq!(warm_targets(&apex, HINGLISH, &auto, Hinglish, None, 1), vec![apex.clone()]);
+        // a general model chosen: that one, and the Hinglish model next to it when two are kept
+        assert_eq!(warm_targets(&turbo, "en", &auto, Hinglish, None, 1), vec![turbo.clone()]);
+        assert_eq!(warm_targets(&turbo, "auto", &auto, Hinglish, None, 1), vec![turbo.clone()]);
+        assert_eq!(warm_targets(&turbo, "auto", &auto, Hinglish, None, 2), vec![turbo.clone(), apex.clone()]);
+        assert_eq!(warm_targets(&turbo, "auto", &auto, Hinglish, Some("hi"), 2), vec![apex.clone(), turbo.clone()]);
+        // Hindi in Devanagari: the general model detects and decodes, as before
+        assert_eq!(warm_targets(&apex, "auto", &auto, Devanagari, None, 1), vec![turbo.clone()], "one model kept: only the one that decodes");
+        assert_eq!(warm_targets(&apex, "auto", &auto, Devanagari, None, 2), vec![apex.clone(), turbo.clone()], "two kept: turbo last (most recent)");
+        // only the Hinglish model downloaded: it decodes English and Hindi by itself
         let d2 = model_dir(&["ggml-hinglish-apex.bin"]);
-        assert!(warm_targets(&d2.join("ggml-hinglish-apex.bin"), "auto", &auto, 1).is_empty());
+        let lone = d2.join("ggml-hinglish-apex.bin");
+        assert_eq!(warm_targets(&lone, "auto", &auto, Hinglish, None, 2), vec![lone.clone()]);
+        // …but Devanagari needs a general model: nothing to warm (the clip will say so)
+        assert!(warm_targets(&lone, "auto", &auto, Devanagari, None, 1).is_empty());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn english_and_hindi_speakers_get_the_one_decode_path() {
+        use HindiScript::{Devanagari, English, Hinglish};
+        let d = model_dir(&["ggml-large-v3-turbo.bin", "ggml-large-v3-q5_0.bin", "ggml-hinglish-apex.bin", "ggml-base.en.bin"]);
+        let (apex, turbo, v3) = (d.join("ggml-hinglish-apex.bin"), d.join("ggml-large-v3-turbo.bin"), d.join("ggml-large-v3-q5_0.bin"));
+        let langs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let en_hi = langs(&["en", "hi"]);
+        // the Hinglish model chosen: it and the best general model on disk
+        assert_eq!(lineup(&apex, "auto", &en_hi, Hinglish, 2), Lineup::Duo { general: v3.clone(), hinglish: apex.clone() });
+        // a general model chosen: that one stays the general model
+        assert_eq!(lineup(&turbo, "auto", &en_hi, Hinglish, 2), Lineup::Duo { general: turbo.clone(), hinglish: apex.clone() });
+        // "Translate to English" still decodes with both
+        assert_eq!(lineup(&turbo, "auto", &en_hi, English, 2), Lineup::Duo { general: turbo.clone(), hinglish: apex.clone() });
+        // an English-only model chosen can't be the general one
+        assert_eq!(lineup(&d.join("ggml-base.en.bin"), "auto", &en_hi, Hinglish, 2), Lineup::Duo { general: v3.clone(), hinglish: apex.clone() });
+        // one model kept: the Hinglish model alone when picked, the classic path otherwise
+        assert_eq!(lineup(&apex, "auto", &en_hi, Hinglish, 1), Lineup::Solo(apex.clone()));
+        assert_eq!(lineup(&turbo, "auto", &en_hi, Hinglish, 1), Lineup::Classic);
+        // Hinglish as the language, and Hindi meetings written in Hinglish: the Hinglish model
+        assert_eq!(lineup(&turbo, HINGLISH, &en_hi, Hinglish, 1), Lineup::Solo(apex.clone()));
+        assert_eq!(lineup(&turbo, "hi", &en_hi, Hinglish, 2), Lineup::Solo(apex.clone()));
+        // Devanagari, other languages, Gujarati among the Auto languages, English only: classic
+        assert_eq!(lineup(&apex, "auto", &en_hi, Devanagari, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "hi", &en_hi, Devanagari, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "hi", &en_hi, English, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "en", &en_hi, Hinglish, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "gu", &en_hi, Hinglish, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "auto", &langs(&["en", "hi", "gu"]), Hinglish, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "auto", &langs(&["en"]), Hinglish, 2), Lineup::Classic);
+        assert_eq!(lineup(&turbo, "auto", &[], Hinglish, 2), Lineup::Classic);
+        let _ = std::fs::remove_dir_all(&d);
+        // no Hinglish model on disk: classic
+        let d = model_dir(&["ggml-large-v3-turbo.bin"]);
+        assert_eq!(lineup(&d.join("ggml-large-v3-turbo.bin"), "auto", &en_hi, Hinglish, 2), Lineup::Classic);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_model_for_the_previous_language_decodes_first() {
+        assert_eq!(first_pass(Some("hi"), false), Pass::Hinglish);
+        assert_eq!(first_pass(Some(HINGLISH), false), Pass::Hinglish);
+        assert_eq!(first_pass(Some("en"), true), Pass::General, "the last clip was English: the general model, whatever is chosen");
+        // nothing heard yet: the model the user picked
+        assert_eq!(first_pass(None, true), Pass::Hinglish);
+        assert_eq!(first_pass(None, false), Pass::General);
+    }
+
+    #[test]
+    fn one_decode_settles_a_clip_only_when_it_is_clearly_that_language() {
+        // English, the detector certain, ordinary words: the general model's decode is the line
+        assert!(english_for_sure("Send the updated deck to Rahul by Friday evening.", 0.93, 0.99, 3.2));
+        // the detector not certain, Hindi words in it, too few words for the clip, an unsure decode
+        assert!(!english_for_sure("Send the updated deck to Rahul by Friday evening.", 0.93, 0.9, 3.2));
+        assert!(!english_for_sure("Kal meeting mein deck bhej dena.", 0.9, 0.99, 2.0));
+        assert!(!english_for_sure("I'm sorry.", 0.95, 0.999, 3.5));
+        assert!(!english_for_sure("Send the deck to them by Friday.", 0.4, 0.99, 3.0));
+        assert!(!english_for_sure("", 0.0, 1.0, 2.0));
+        // the Hinglish model heard Hindi: done. Plain English from it goes to the general model
+        assert!(hinglish_for_sure("Kal subah das baje meeting hai, sabko yaad dila dena.", 3.4));
+        assert!(hinglish_for_sure("कल सुबह दस बजे मीटिंग है", 3.0));
+        assert!(!hinglish_for_sure("Send the updated deck to raahul by friday evening.", 3.2));
+        assert!(!hinglish_for_sure("nan", 2.0), "the Hinglish model's word for nothing");
+        assert!(!hinglish_for_sure("", 2.0));
+    }
+
+    #[test]
+    fn two_decodes_keep_english_from_the_general_model_and_hindi_from_the_hinglish_one() {
+        // English speech: both say the same words, the general model spells them better
+        assert_eq!(settle("Send the updated deck to Rahul by Friday evening.", "Send the updated deck to raahul by friday evening.", 3.2), (Pass::General, "en"));
+        assert_eq!(settle("Open my inbox.", "Open my in box", 1.2), (Pass::General, "en"));
+        // Hindi speech: the general model's English is a translation, the Hinglish model's line is kept
+        assert_eq!(settle("Send the deck in the meeting tomorrow.", "Kal meeting mein deck bhej dena.", 2.0), (Pass::Hinglish, "hi"));
+        // …also when the Hindi has none of the usual marker words
+        assert_eq!(settle("Let's go.", "Chalo.", 1.0), (Pass::Hinglish, "hi"));
+        // one of them unusable: the other
+        assert_eq!(settle("Thanks for the update.", "nan", 2.0), (Pass::General, "en"));
+        assert_eq!(settle("", "Aaj shaam ko main thoda busy hoon.", 3.0), (Pass::Hinglish, "hi"));
+        assert_eq!(settle("to카 exit 일본", "What's on my calendar?", 1.5), (Pass::Hinglish, "en"));
+        assert_eq!(settle("", "", 2.0), (Pass::General, "en"));
+    }
+
+    #[test]
+    fn transcripts_that_fell_apart_are_not_usable() {
+        assert!(usable("What's on my calendar?", 1.3));
+        assert!(usable("Aaj ka kaam poora ho gaya.", 2.8));
+        assert!(usable("Café déjà vu, naïve résumé.", 3.0), "accented Latin letters are fine");
+        for (t, secs) in [("", 2.0), ("nan", 6.0), ("Nan.", 2.0), ("Thank you.", 1.5), ("[BLANK_AUDIO]", 5.0), ("ButHHH Hamilton, to카 exit. 일本", 3.0), ("и так далее", 2.0)] {
+            assert!(!usable(t, secs), "{t:?}");
+        }
+        // a few letters for a long clip: the decode stopped after the first words
+        assert!(!usable("And then.", 6.7));
+        assert!(usable("And then.", 1.5));
+        assert!(same_words("Kal ki meeting cancel kar do", "kal ki meeting, cancel kardo."));
+        assert!(!same_words("I was talking to you, but the call got cut.", "Main aapse baat kar rahi thi, lekin call cut gaya."));
+        assert!(!same_words("", ""));
+        assert_eq!(hinglish_prompt(""), HINGLISH_PROMPT);
+        assert_eq!(hinglish_prompt("Flo, Priya. कल मीटिंग है सबको बता देना।"), format!("{HINGLISH_PROMPT} Flo, Priya."));
+        // the user's dictionary words come back in their own spelling
+        assert_eq!(restore_case("Kal subah priya ko call karna, slack par.", "Flo, Priya, Rahul, Slack. Previous sentence here."), "Kal subah Priya ko call karna, Slack par.");
+        assert_eq!(restore_case("the flow is slow", "Flo, Priya"), "the flow is slow", "whole words only");
+        assert_eq!(restore_case("send it to priya", "Priya is here. Another sentence."), "send it to priya", "no dictionary list in the prompt");
+        assert_eq!(restore_case("send it to priya", ""), "send it to priya");
+        assert_eq!(model_nick(Path::new("/m/ggml-hinglish-apex.bin")), "hinglish-apex");
+        assert_eq!(model_nick(Path::new("/m/ggml-custom.bin")), "custom");
+    }
+
+    #[test]
+    fn a_full_precision_model_is_loaded_from_its_compact_copy() {
+        let d = std::env::temp_dir().join(format!("flo-compact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let header = |ftype: i32| -> Vec<u8> {
+            let mut b = 0x6767_6d6cu32.to_le_bytes().to_vec();
+            for v in [51866, 1500, 1280, 20, 32, 448, 1280, 20, 4, 128, ftype] {
+                b.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+            b
+        };
+        let model = d.join("ggml-hinglish-apex.bin");
+        let copy = d.join(".ggml-hinglish-apex-q5_0.bin");
+        std::fs::write(&model, header(1)).unwrap();
+        assert_eq!(compact_path(&model), Some(copy.clone()));
+        assert_eq!(compact_path(Path::new("/")), None);
+        // no copy yet: the model itself
+        assert_eq!(file_to_load(&model), model);
+        // a file that isn't a 5-bit model (a damaged or foreign one) is never loaded
+        std::fs::write(&copy, header(1)).unwrap();
+        assert_eq!(file_to_load(&model), model);
+        std::fs::write(&copy, b"junk").unwrap();
+        assert_eq!(file_to_load(&model), model);
+        // the real copy is
+        std::fs::write(&copy, header(crate::ggml_convert::FTYPE_Q5_0)).unwrap();
+        assert_eq!(file_to_load(&model), copy);
+        // the model downloaded again (newer than the copy): the copy is stale
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&model).unwrap().set_modified(later).unwrap();
+        assert_eq!(file_to_load(&model), model);
+        // deleting a model deletes its copy
+        remove_model_path(&model).unwrap();
+        assert!(!model.exists() && !copy.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_large_full_precision_models_get_a_compact_copy() {
+        const GB: u64 = 1 << 30;
+        // the Hinglish model and full-precision Turbo: f16, 1.6 GB
+        assert!(needs_compact(Some(1), 1_624_555_275, false, Some(20.0)));
+        assert!(needs_compact(Some(1), 1_624_555_275, false, None), "free space unknown: go ahead");
+        // already made, already 5-bit (the catalogue's q5_0 models), small models, not a model at all
+        assert!(!needs_compact(Some(1), 1_624_555_275, true, Some(20.0)));
+        assert!(!needs_compact(Some(crate::ggml_convert::FTYPE_Q5_0), 2 * GB, false, Some(20.0)));
+        assert!(!needs_compact(Some(1), 480_000_000, false, Some(20.0)), "Whisper Small in f16 is small enough");
+        assert!(!needs_compact(None, 2 * GB, false, Some(20.0)));
+        // a nearly full disk: the copy can wait
+        assert!(!needs_compact(Some(1), 1_624_555_275, false, Some(2.0)));
+        assert_eq!(COMPACT_MIN_BYTES, GB);
+    }
+
+    #[test]
+    fn a_transcript_that_repeats_its_context_is_caught() {
+        let prompt = "Flo, Priya, Rahul. Aaj ki meeting mein humne teen baaton par charcha ki. Pehli baat yeh hai ki naya app agle mahine launch hoga.";
+        // seen in the benchmark: the clip's own words, then the previous sentence again
+        assert!(echoes_context("Doosri baat yeh hai ki teen baaton par charcha ki. Pehli baat yeh hai ki naya app agle mahine launch hoga.", prompt));
+        assert!(echoes_context("pehli baat yeh hai ki naya app", prompt), "case and punctuation don't matter");
+        // the next sentence, sharing a few words with the last one, is not an echo
+        assert!(!echoes_context("Doosri baat yeh hai ki team ko do naye log chahiye.", prompt));
+        assert!(!echoes_context("Teesri baat yeh hai ki budget ki manjoori abhi baaki hai.", prompt));
+        // names from the dictionary, said in a row, are the user's own words
+        assert!(!echoes_context("Flo, Priya, Rahul, Flo, Priya, Rahul.", "Flo, Priya, Rahul. Send it today."));
+        assert!(!echoes_context("Send the deck to Rahul by Friday evening.", ""));
+        assert!(!echoes_context("", prompt));
+        // the retry keeps the dictionary and drops the sentence
+        assert_eq!(dictionary_only(prompt), "Flo, Priya, Rahul.");
+        assert_eq!(dictionary_only("Flo, Priya, Rahul"), "Flo, Priya, Rahul");
+        assert_eq!(dictionary_only("Send it today. And tomorrow."), "");
+        assert_eq!(dictionary_only("Well, send it to them today. And tomorrow, the rest of it goes out."), "", "a sentence with a comma is not a list");
+        assert_eq!(dictionary_only(""), "");
+    }
+
+    #[test]
+    fn a_clip_without_a_voice_is_dropped_unless_it_is_a_long_sure_sentence() {
+        // typing next to the microphone (the benchmark's case): no voice, a short made-up sentence
+        assert!(dropped_as_noise(Some(false), "And I'll see you next time.", 0.9));
+        assert!(dropped_as_noise(Some(false), "Thank you.", 0.99));
+        assert!(dropped_as_noise(Some(false), "", 0.0));
+        // long but unsure: still noise
+        assert!(dropped_as_noise(Some(false), "I think that we should go and see what is over there right now", 0.55));
+        // a long sentence the speech model is sure of: the voice-activity model missed a real voice
+        assert!(!dropped_as_noise(Some(false), "Please send the updated pricing sheet to the design team before the call tomorrow.", 0.93));
+        // a voice, or no verdict: nothing is dropped
+        assert!(!dropped_as_noise(Some(true), "Okay.", 0.4));
+        assert!(!dropped_as_noise(None, "And I'll see you next time.", 0.9));
+    }
+
+    #[test]
+    fn a_decode_that_says_a_long_stretch_twice_is_noticed() {
+        // the benchmark's case: one decode of an 8 s clip
+        assert!(repeats_itself(
+            "Aaj ki meeting mein hamne tin baaton par charcha ki. Pahli baat yah hai ki naya act agle mahine launch hoga. Doosri baat yah hai ki tin baaton par charcha ki. Pahli baat yah hai ki naya act agle mahine launch hoga. Doosri baat yah hai ki tin"
+        ));
+        assert!(repeats_itself("Please send the report to the whole team by Friday. please send the report to the whole team by Friday"), "case and punctuation don't matter");
+        // ordinary speech: shared openings, a short phrase said twice, lists
+        assert!(!repeats_itself("Pahli baat yah hai ki naya app agle mahine launch hoga. Doosri baat yah hai ki team ko do naye log chahiye."));
+        assert!(!repeats_itself("I want to go, I want to go now, and I want to go with you."));
+        assert!(!repeats_itself("One two three four five six seven, one two three four five six seven."), "seven words are not enough");
+        assert!(!repeats_itself("Send the updated deck to Rahul by Friday evening."));
+        assert!(!repeats_itself(""));
     }
 
     #[test]

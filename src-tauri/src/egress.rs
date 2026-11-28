@@ -25,7 +25,7 @@ pub enum HostClass {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
     Stt,
     Cleanup,
@@ -141,6 +141,21 @@ pub struct Egress {
     account_host: Arc<Mutex<Option<String>>>,
     /// hosts of MCP servers the user added (Purpose::Mcp only)
     mcp_hosts: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// one HTTP client per (purpose, cloud allowed), kept for the life of the app so its
+    /// connections are reused: a new client per request paid DNS + TCP + TLS every time
+    clients: Arc<Mutex<std::collections::HashMap<(Purpose, bool), reqwest::Client>>>,
+    /// when each origin last carried a request (a warm-up is skipped while its connection is fresh)
+    last_used: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+}
+
+/// A connection used this recently is still open: no warm-up needed.
+pub const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+/// Idle connections are kept this long (most providers close theirs after about a minute).
+const POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// scheme://host[:port] of a URL ("" when it isn't one).
+fn origin_of(url: &str) -> String {
+    url::Url::parse(url).ok().filter(|u| u.has_host()).map(|u| u.origin().ascii_serialization()).unwrap_or_default()
 }
 
 impl Default for Egress {
@@ -151,7 +166,13 @@ impl Default for Egress {
 
 impl Egress {
     pub fn new() -> Self {
-        Self { log: Arc::new(Mutex::new(VecDeque::new())), account_host: Arc::new(Mutex::new(None)), mcp_hosts: Arc::new(Mutex::new(Default::default())) }
+        Self {
+            log: Arc::new(Mutex::new(VecDeque::new())),
+            account_host: Arc::new(Mutex::new(None)),
+            mcp_hosts: Arc::new(Mutex::new(Default::default())),
+            clients: Arc::new(Mutex::new(Default::default())),
+            last_used: Arc::new(Mutex::new(Default::default())),
+        }
     }
 
     fn push(&self, host: &str, purpose: Purpose, allowed: bool, bytes: u64) {
@@ -176,6 +197,7 @@ impl Egress {
 
     /// Record a completed AI call with its token usage.
     pub fn record_usage(&self, url: &str, purpose: Purpose, bytes: u64, tokens_in: Option<u64>, tokens_out: Option<u64>) {
+        self.touch(url);
         self.push_full(&host_of(url), purpose, true, bytes, tokens_in, tokens_out);
     }
 
@@ -218,6 +240,7 @@ impl Egress {
 
     /// Record a completed request (bytes sent+received).
     pub fn record(&self, url: &str, purpose: Purpose, bytes: u64) {
+        self.touch(url);
         self.push(&host_of(url), purpose, true, bytes);
     }
 
@@ -225,9 +248,59 @@ impl Egress {
         self.log.lock().iter().rev().cloned().collect()
     }
 
-    /// HTTP client whose redirects are re-checked against the policy.
+    /// Note that `url`'s origin just carried a request (its connection is open in the pool).
+    fn touch(&self, url: &str) {
+        let o = origin_of(url);
+        if !o.is_empty() {
+            self.last_used.lock().insert(o, std::time::Instant::now());
+        }
+    }
+
+    /// Is a connection to `url`'s origin likely still open (used within `WARM_FOR`)?
+    pub fn is_warm(&self, url: &str) -> bool {
+        self.last_used.lock().get(&origin_of(url)).is_some_and(|t| t.elapsed() < WARM_FOR)
+    }
+
+    /// Open the connection to `url`'s host ahead of the real request (DNS, TCP and TLS take
+    /// 150-600 ms on a cold start), so the request that follows goes out at once. Sends an empty
+    /// HEAD to the origin: no key, no user data. Follows the same policy as any request (a host
+    /// the purpose may not reach is not contacted, silently) and is skipped while the connection
+    /// is still fresh. Returns whether a warm-up went out.
+    pub async fn prewarm(&self, url: &str, purpose: Purpose, cloud_allowed: bool) -> bool {
+        let host = host_of(url);
+        let origin = origin_of(url);
+        if host.is_empty() || origin.is_empty() || self.is_warm(url) {
+            return false;
+        }
+        if !(is_allowed(&host, purpose, cloud_allowed) || self.is_account_host(&host, purpose)) {
+            return false;
+        }
+        // mark first, so two key presses in a row don't both warm up
+        self.touch(url);
+        let t0 = std::time::Instant::now();
+        let sent = self.client(purpose, cloud_allowed).head(&origin).timeout(std::time::Duration::from_secs(4)).send().await;
+        match sent {
+            Ok(_) => {
+                self.push(&host, purpose, true, 0);
+                log::debug!("warm-up: connection to {host} ready in {} ms", t0.elapsed().as_millis());
+                true
+            }
+            Err(_) => {
+                self.last_used.lock().remove(&origin);
+                false
+            }
+        }
+    }
+
+    /// HTTP client whose redirects are re-checked against the policy. One client per
+    /// (purpose, cloud allowed) for the life of the app: its pooled keep-alive connections are
+    /// what make the second request to a provider skip the TLS handshake.
     pub fn client(&self, purpose: Purpose, cloud_allowed: bool) -> reqwest::Client {
-        let me = self.clone();
+        if let Some(c) = self.clients.lock().get(&(purpose, cloud_allowed)) {
+            return c.clone();
+        }
+        // the policy sees the live allow-lists and the log, not the client pool (no cycle)
+        let me = Egress { clients: Default::default(), last_used: Default::default(), ..self.clone() };
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
             let host = attempt.url().host_str().unwrap_or_default().to_string();
             if attempt.previous().len() > 8 {
@@ -239,12 +312,16 @@ impl Egress {
                 attempt.stop()
             }
         });
-        reqwest::Client::builder()
+        let c = reqwest::Client::builder()
             .redirect(policy)
             .user_agent("Flo/0.1")
             .connect_timeout(std::time::Duration::from_secs(10))
+            .pool_idle_timeout(POOL_IDLE)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .tcp_nodelay(true)
             .build()
-            .expect("http client")
+            .expect("http client");
+        self.clients.lock().entry((purpose, cloud_allowed)).or_insert(c).clone()
     }
 }
 
@@ -320,5 +397,35 @@ mod tests {
     fn lookalike_hosts_denied() {
         assert_eq!(classify_host("api.openai.com.evil.io"), HostClass::Unknown);
         assert_eq!(classify_host("nothuggingface.co"), HostClass::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_warm_up_follows_the_same_rules_as_a_request() {
+        let e = Egress::new();
+        // the assistant may not use the cloud: the provider is not contacted, and nothing is logged
+        assert!(!e.prewarm("https://api.anthropic.com/", Purpose::Assistant, false).await);
+        // a host that isn't on the list, or not a URL at all
+        assert!(!e.prewarm("https://evil.example.com/", Purpose::Assistant, true).await);
+        assert!(!e.prewarm("not a url", Purpose::Assistant, true).await);
+        assert!(e.entries().is_empty());
+        assert!(!e.is_warm("https://api.anthropic.com/v1/messages"));
+        // a request marks its origin warm, so the next key press doesn't warm it again
+        e.record("https://api.anthropic.com/v1/messages", Purpose::Assistant, 10);
+        assert!(e.is_warm("https://api.anthropic.com/"));
+        assert!(!e.is_warm("https://api.openai.com/v1"));
+        assert!(!e.prewarm("https://api.anthropic.com/", Purpose::Assistant, true).await, "already warm: no extra request");
+        assert_eq!(e.entries().len(), 1);
+    }
+
+    #[test]
+    fn origins() {
+        assert_eq!(origin_of("https://api.anthropic.com/v1/messages"), "https://api.anthropic.com");
+        assert_eq!(origin_of("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434");
+        assert_eq!(origin_of("nonsense"), "");
     }
 }

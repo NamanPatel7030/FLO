@@ -8,6 +8,8 @@ export interface FloBubbleNative {
   setEnabled(on: boolean): void;
   isEnabled(): boolean;
   isServiceOn(): boolean;
+  /** The service is connected right now (switched on in settings is not the same thing). */
+  isServiceRunning?(): boolean;
   openSettings(): void;
   /** Flo's App info page (Android 13+: its menu holds "Allow restricted settings"). */
   openAppInfo?(): void;

@@ -576,6 +576,54 @@ pub fn looks_hinglish(s: &str) -> bool {
     s.split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect::<String>()).any(|w| MARKERS.contains(&w.as_str()))
 }
 
+/// The Hinglish model's textbook romanization of common words, and the spelling people type.
+const COLLOQUIAL: &[(&str, &str)] = &[
+    ("hamen", "humein"), ("hamne", "humne"), ("hamko", "humko"), ("ham", "hum"), ("yah", "yeh"), ("vah", "woh"), ("chaahie", "chahiye"),
+    ("chaahiye", "chahiye"), ("tin", "teen"), ("pahle", "pehle"), ("pahli", "pehli"), ("pahla", "pehla"), ("gai", "gayi"), ("gae", "gaye"),
+    ("dijie", "dijiye"), ("kijie", "kijiye"), ("lijie", "lijiye"), ("aaie", "aaiye"), ("bataie", "bataiye"), ("islie", "isliye"),
+    ("krpaya", "kripya"), ("kripaya", "kripya"), ("shukravaar", "shukravar"), ("somvaar", "somvar"), ("karoonga", "karunga"),
+    ("karoongi", "karungi"), ("aaoonga", "aaunga"), ("jaoonga", "jaunga"), ("bhejana", "bhejna"), ("dilaana", "dilana"),
+    ("haphte", "hafte"), ("haphta", "hafta"), ("sidhe", "seedhe"), ("nahin", "nahi"), ("kyon", "kyun"), ("doosri", "doosri"),
+    ("dusri", "doosri"), ("tisri", "teesri"), ("thik", "theek"), ("achchha", "accha"), ("achchhi", "acchi"), ("zaruri", "zaroori"),
+    ("jaruri", "zaroori"), ("zarur", "zaroor"), ("jarur", "zaroor"), ("hue", "hue"), ("huee", "hui"), ("aaega", "aayega"),
+    ("jaega", "jayega"), ("hoon", "hoon"),
+];
+
+/// A Hinglish line the way people type it: the Hinglish model's textbook spellings of everyday
+/// words ("hamen yah feature chaahie") in their common form ("humein yeh feature chahiye").
+/// Only whole words from a fixed list change, case and punctuation stay; "ke lie" becomes
+/// "ke liye" (never the English "lie" on its own). For lines of Hindi speech only.
+pub fn colloquial(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prev = String::new();
+    for (i, tok) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let start = tok.find(|c: char| c.is_alphanumeric()).unwrap_or(tok.len());
+        let end = tok.rfind(|c: char| c.is_alphanumeric()).map(|e| e + tok[e..].chars().next().map_or(1, char::len_utf8)).unwrap_or(start);
+        let (head, core, tail) = (&tok[..start], &tok[start..end.max(start)], &tok[end.max(start)..]);
+        let lower = core.to_lowercase();
+        let swap = match lower.as_str() {
+            "lie" if matches!(prev.as_str(), "ke" | "ki" | "is" | "us") => Some("liye"),
+            w => COLLOQUIAL.iter().find(|(from, to)| *from == w && from != to).map(|(_, to)| *to),
+        };
+        out.push_str(head);
+        match swap {
+            Some(to) if core.chars().next().is_some_and(char::is_uppercase) => {
+                let mut cs = to.chars();
+                out.extend(cs.next().into_iter().flat_map(char::to_uppercase));
+                out.push_str(cs.as_str());
+            }
+            Some(to) => out.push_str(to),
+            None => out.push_str(core),
+        }
+        out.push_str(tail);
+        prev = lower;
+    }
+    out
+}
+
 /// An everyday Hindi word as Hinglish spells it ("kal", "mein", "bhej", "chahiye"): never a
 /// misheard name, so the learned-term corrector leaves it alone (`learning::is_common`).
 pub fn is_common_word(w: &str) -> bool {
@@ -586,6 +634,18 @@ pub fn is_common_word(w: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hinglish_models_textbook_spellings_become_the_ones_people_type() {
+        assert_eq!(colloquial("Yaar, mujhe lagta hai ki hamen yah feature next week tak ship karna chaahie."), "Yaar, mujhe lagta hai ki humein yeh feature next week tak ship karna chahiye.");
+        assert_eq!(colloquial("Aaj ki meeting mein hamne tin baaton par charcha ki. Pahli baat yah hai."), "Aaj ki meeting mein humne teen baaton par charcha ki. Pehli baat yeh hai.");
+        assert_eq!(colloquial("Krpaya is mahine ki report shukravaar tak bhej dijie."), "Kripya is mahine ki report shukravar tak bhej dijiye.");
+        assert_eq!(colloquial("Meeting khatm ho gai hai. Yah theek hai?"), "Meeting khatm ho gayi hai. Yeh theek hai?");
+        // "lie" only after a postposition; English words and everything else stay as they are
+        assert_eq!(colloquial("Aapke lie ek call hai, is lie ruk jao. Don't lie to me."), "Aapke lie ek call hai, is liye ruk jao. Don't lie to me.");
+        assert_eq!(colloquial("Client ne reschedule kiya hai."), "Client ne reschedule kiya hai.");
+        assert_eq!(colloquial(""), "");
+    }
 
     #[test]
     fn common_words_use_hinglish_spelling() {

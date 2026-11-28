@@ -5,6 +5,7 @@ import {
   Inter_700Bold,
   useFonts,
 } from '@expo-google-fonts/inter';
+import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, BackHandler, Easing, Linking, Platform, StyleSheet, Text, View } from 'react-native';
@@ -279,6 +280,26 @@ export default function App() {
   );
 }
 
+/**
+ * Screens draw edge to edge, so a scrolled page slid under the clock and battery icons and the two
+ * were unreadable on top of each other. A band of the page colour behind the status bar fixes that.
+ */
+function StatusScrim() {
+  const insets = useSafeAreaInsets();
+  if (Platform.OS === 'web' || insets.top <= 0) return null;
+  // the page colour, fading out just below the bar (the page's own gradient shows through at the edge)
+  const solid = colors.dark ? 'rgba(5,7,11,0.92)' : 'rgba(244,245,251,0.92)';
+  const clear = colors.dark ? 'rgba(5,7,11,0)' : 'rgba(244,245,251,0)';
+  return (
+    <LinearGradient
+      pointerEvents="none"
+      colors={[solid, solid, clear]}
+      locations={[0, 0.7, 1]}
+      style={{ position: 'absolute', top: 0, left: 0, right: 0, height: insets.top + 12 }}
+    />
+  );
+}
+
 function Themed() {
   const { dark } = usePrefs();
   return (
@@ -291,6 +312,7 @@ function Themed() {
               <DesktopAccentSync />
               <View style={[styles.app, { backgroundColor: colors.bg }]}>
                 <Root />
+                <StatusScrim />
               </View>
             </ComputerProvider>
           </BubbleSettingsProvider>

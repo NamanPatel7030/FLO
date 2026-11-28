@@ -621,7 +621,7 @@ export function BubbleSettingsScreen({ onBack, onSpeech }: { onBack: () => void;
             {s.language === 'auto'
               ? 'Your phone language. Android 14 and later also switch between English, Hindi and Gujarati as you speak.'
               : s.language === 'hinglish'
-                ? 'Hindi and English mixed, typed in English letters.'
+                ? 'Hindi and English mixed, typed in English letters: "kal meeting mein milte hain".'
                 : s.language === 'hi-IN'
                   ? 'Typed in Devanagari, ending sentences with ।'
                   : s.language === 'gu-IN'

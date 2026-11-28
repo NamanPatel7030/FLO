@@ -316,11 +316,21 @@ export function setMode(s: BubbleSettings, mode: 'dictation' | 'assistant', on: 
   return { ...next, [home]: action };
 }
 
-/** The recognizer language: a BCP-47 tag (null = the phone's own), plus languages Android 14+ may detect. */
-export function speechLang(l: SpeechLanguage): { tag: string | null; detect: string[] } {
-  if (l === 'auto') return { tag: null, detect: ['en-IN', 'hi-IN', 'gu-IN'] };
-  if (l === 'hinglish') return { tag: 'en-IN', detect: [] };
-  return { tag: l, detect: [] };
+/**
+ * The recognizer language: a BCP-47 tag (null = the phone's own), languages Android 14+ may switch
+ * between, and whether Hindi it hears is then written in English letters.
+ *
+ * Hinglish listens with Google's Indian English recognizer, which already writes Hindi words in English
+ * letters ("mujhe kal meeting mein jana hai") and keeps English as English. Measured on an Android 16
+ * emulator with recorded clips: the Hindi recognizer plus romanizing was a little better on Hindi words
+ * ("kal", not "cal") but wrecked English ones ("I will call you" came out as "Aayi vil call you"), so it
+ * is not used. What does stay on: any Devanagari that still comes back is romanized, and Hindi words the
+ * recognizer capitalised mid-sentence are put back in small letters (lib/hinglish.ts, FloRoman.kt).
+ */
+export function speechLang(l: SpeechLanguage): { tag: string | null; detect: string[]; romanize: boolean } {
+  if (l === 'auto') return { tag: null, detect: ['en-IN', 'hi-IN', 'gu-IN'], romanize: false };
+  if (l === 'hinglish') return { tag: 'en-IN', detect: [], romanize: true };
+  return { tag: l, detect: [], romanize: false };
 }
 
 export function toggleHiddenApp(s: BubbleSettings, pkg: string): BubbleSettings {
@@ -441,6 +451,8 @@ export interface NativeBubbleConfig {
   sounds: boolean;
   langTag: string | null;
   langDetect: string[];
+  /** Hinglish: write Hindi the recognizer heard in English letters */
+  romanize: boolean;
   engine: SpeechEngine;
   stopOn: StopOn;
   cleanup: boolean;
@@ -482,6 +494,7 @@ export function toNative(s: BubbleSettings, appAccent: string | null): NativeBub
     sounds: s.sounds,
     langTag: lang.tag,
     langDetect: lang.detect,
+    romanize: lang.romanize,
     engine: s.engine,
     stopOn: s.stopOn,
     cleanup: s.cleanup,

@@ -1,15 +1,18 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import clsx from "clsx";
-import { ArrowDown, CalendarDays, ListChecks, Mail, Mic, Pencil, Plus, Radio, Sparkles, Square, StickyNote, Trash2, Copy, Users } from "lucide-react";
+import { ArrowDown, CalendarDays, ListChecks, Mail, MessageSquare, Mic, Pencil, Plus, Radio, Search, Sparkles, Square, StickyNote, Trash2, Copy, Users, X } from "lucide-react";
 import { gmailComposeUrl, isStructuredNotes, rowForTime, splitTimestamps } from "../../lib/agenda";
 import { parseInline } from "../../lib/markdown";
 import { openLink } from "../../lib/useCalendar";
 import { splitLive } from "../../lib/liveText";
 import { isStopped, markStopped, stopMeetingNow } from "../../lib/meetingStops";
+import { markMatches, noteMarkdown, progressLabel, PROGRESS_STAGES, searchTranscript } from "../../lib/meetingText";
+import { copyText } from "../../lib/clipboard";
 import { api, on } from "../../lib/api";
 import { formatClock, formatDuration, relativeTime } from "../../lib/format";
-import { EV, type FollowupDraft, type KnownVoice, type MeetingEvent, type MeetingEventInfo, type MeetingInfo, type MeetingSegment, type NameGuess, type Note } from "../../lib/types";
+import { EV, type FollowupDraft, type KnownVoice, type MeetingEvent, type MeetingEventInfo, type MeetingInfo, type MeetingProgress, type MeetingSegment, type NameGuess, type Note, type NotesDraft } from "../../lib/types";
 import { useStore, usePick, usePageArg } from "../store";
 import { indicLang, shownName, speakerColor as defaultColor, speakerPalette, speakerStats, splitOwner } from "../../lib/speakers";
 import { deviceWord } from "../../lib/os";
@@ -300,7 +303,10 @@ function TranscriptRows({
   onRename,
   guesses,
   live,
+  query,
 }: {
+  /** search text: its words are highlighted, and every row names its speaker (rows are not adjacent) */
+  query?: string;
   segs: MeetingSegment[];
   me?: string;
   names?: string[];
@@ -317,7 +323,7 @@ function TranscriptRows({
     <>
       {segs.map((s, i) => {
         const who = s.speaker;
-        const showWho = !!who && (i === 0 || segs[i - 1].speaker !== who);
+        const showWho = !!who && (!!query || i === 0 || segs[i - 1].speaker !== who);
         const lang = indicLang(s.text);
         return (
           <motion.div
@@ -337,7 +343,17 @@ function TranscriptRows({
                 </div>
               )}
               <div lang={lang} dir="auto" data-testid="transcript-text" className={clsx("selectable break-words text-[13.5px]", lang ? "leading-[1.8]" : "leading-relaxed")}>
-                {s.text}
+                {query
+                  ? markMatches(s.text, query).map((m, k) =>
+                      m.hit ? (
+                        <mark key={k} data-testid="transcript-hit" className="rounded-[3px] bg-brand-400/25 px-[1px] text-inherit">
+                          {m.v}
+                        </mark>
+                      ) : (
+                        <span key={k}>{m.v}</span>
+                      ),
+                    )
+                  : s.text}
               </div>
             </div>
           </motion.div>
@@ -817,6 +833,124 @@ function useSummaryPending(note: Note) {
   return pending;
 }
 
+/** What Flo is doing with this meeting after Stop (null once the notes are written). */
+function useMeetingProgress(noteId: string): MeetingProgress | null {
+  const [p, setP] = useState<MeetingProgress | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setP(null);
+    api
+      .meetingProgress(noteId)
+      .then((x) => alive && setP((cur) => cur ?? x))
+      .catch(() => {});
+    const off = on<MeetingProgress>(EV.meetingProgress, (e) => {
+      if (e.noteId === noteId) setP(e.stage === "done" ? null : e);
+    });
+    // never show a stale step forever (the app closed mid-way)
+    const t = setInterval(() => {
+      api
+        .meetingProgress(noteId)
+        .then((x) => alive && setP((cur) => (cur && !x ? null : cur)))
+        .catch(() => {});
+    }, 15_000);
+    return () => {
+      alive = false;
+      off();
+      clearInterval(t);
+    };
+  }, [noteId]);
+  return p;
+}
+
+/** The notes while Flo is still writing them (the text so far); null before and after. */
+function useNotesDraft(noteId: string, writingNotes: boolean): string | null {
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(null);
+    return on<NotesDraft>(EV.meetingDraft, (e) => {
+      if (e.noteId === noteId) setDraft(e.summary);
+    });
+  }, [noteId]);
+  // the finished notes replace the draft
+  useEffect(() => {
+    if (!writingNotes) setDraft(null);
+  }, [writingNotes]);
+  return writingNotes ? draft : null;
+}
+
+/** The steps of writing a meeting up, the current one named. */
+function ProgressLine({ p, fallback }: { p: MeetingProgress | null; fallback?: string }) {
+  const label = progressLabel(p) || fallback;
+  if (!label) return null;
+  const at = p ? PROGRESS_STAGES.indexOf(p.stage as (typeof PROGRESS_STAGES)[number]) : -1;
+  return (
+    <div data-testid="meeting-progress" data-stage={p?.stage ?? ""} className="flex items-center gap-2 text-[13px] text-muted" aria-live="polite">
+      <span className="flex gap-1" aria-hidden>
+        {PROGRESS_STAGES.map((st, i) => (
+          <span key={st} className={clsx("h-1.5 w-1.5 rounded-full", i < at ? "bg-brand-400" : i === at ? "animate-pulse bg-brand-400" : "bg-[var(--fg-faint)] opacity-40")} />
+        ))}
+      </span>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+/** Ask this meeting: an answer from the transcript only, with [mm:ss] links to the lines. */
+function AskMeeting({ noteId }: { noteId: string }) {
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [answer, setAnswer] = useState<{ q: string; a: string; error?: boolean } | null>(null);
+  useEffect(() => {
+    setQ("");
+    setAnswer(null);
+  }, [noteId]);
+  const ask = async () => {
+    const question = q.trim();
+    if (!question || busy) return;
+    setBusy(true);
+    try {
+      setAnswer({ q: question, a: await api.meetingAsk(noteId, question) });
+    } catch (e) {
+      setAnswer({ q: question, a: String(e), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mt-3" data-testid="meeting-ask">
+      <form
+        className="flex items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void ask();
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--glass)] px-2.5 py-1.5">
+          <MessageSquare size={13} className="shrink-0 text-faint" />
+          <input
+            data-testid="meeting-ask-input"
+            aria-label="Ask about this meeting"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Ask about this meeting: what did we decide on pricing?"
+            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint"
+          />
+        </div>
+        <Button size="sm" disabled={busy || !q.trim()} onClick={() => void ask()}>
+          {busy ? "Reading…" : "Ask"}
+        </Button>
+      </form>
+      {answer && (
+        <div data-testid="meeting-ask-answer" className={clsx("mt-2 rounded-lg bg-[var(--glass)] p-3 text-[13px] leading-relaxed", answer.error && "text-red-500")}>
+          <div className="mb-1 text-[11.5px] text-faint">{answer.q}</div>
+          {answer.error ? <p>{answer.a}</p> : <StructuredNotes src={answer.a} />}
+          {!answer.error && <div className="mt-1.5 text-[11px] text-faint">From this meeting's transcript only.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The calendar meeting these notes were taken in (automatic notes / "Take notes"). */
 function EventBadge({ ev }: { ev: MeetingEventInfo }) {
   const when = new Date(ev.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -846,7 +980,11 @@ function jumpToTime(sec: number) {
   }, 1600);
 }
 
+/** How a [mm:ss] link shows its line (the note clears a transcript search first). */
+const JumpCtx = createContext<(sec: number) => void>(jumpToTime);
+
 function NotesInline({ text }: { text: string }) {
+  const jump = useContext(JumpCtx);
   return (
     <>
       {splitTimestamps(text).map((p, i) =>
@@ -854,7 +992,7 @@ function NotesInline({ text }: { text: string }) {
           <button
             key={i}
             data-testid="summary-ts"
-            onClick={() => jumpToTime(p.sec)}
+            onClick={() => jump(p.sec)}
             className="mx-0.5 rounded-md bg-brand-400/10 px-1 font-mono text-[11px] tabular-nums text-brand-600 hover:bg-brand-400/20 dark:text-brand-300"
             title="Show in the transcript"
           >
@@ -974,7 +1112,20 @@ function FollowupDraftPanel({ noteId, onToast }: { noteId: string; onToast: (t: 
 
 function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "success" | "info" | "error"; text: string }) => void }) {
   const { go, refreshNotes } = usePick("go", "refreshNotes");
-  const writing = useSummaryPending(note);
+  const pending = useSummaryPending(note);
+  const progress = useMeetingProgress(note.id);
+  // no summary yet and Flo is still on it (stopped here, or stopped by automatic notes)
+  const writing = pending || (!!progress && !note.summary);
+  const draft = useNotesDraft(note.id, progress?.stage === "notes");
+  const [query, setQuery] = useState("");
+  useEffect(() => setQuery(""), [note.id]);
+  const hits = useMemo(() => (query.trim() ? searchTranscript(note.transcript, query) : []), [note.transcript, query]);
+  const shown = query.trim() ? hits.map((i) => note.transcript[i]) : note.transcript;
+  // a [mm:ss] link points into the whole transcript: drop the search, then show the line
+  const jump = (sec: number) => {
+    flushSync(() => setQuery(""));
+    jumpToTime(sec);
+  };
   const [added, setAdded] = useState<Set<number>>(new Set());
   const [infoTick, setInfoTick] = useState(0);
   const info = useMeetingInfo(note.id, note.transcript, infoTick);
@@ -1003,6 +1154,7 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
   const palette = useMemo(() => speakerPalette(note.transcript.map((x) => x.speaker)), [note.transcript]);
   return (
     <ColorCtx.Provider value={palette}>
+    <JumpCtx.Provider value={jump}>
     <div className="flex flex-col gap-4">
       <Card strong className="p-5">
         <div className="flex items-start justify-between gap-3">
@@ -1029,6 +1181,20 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
             >
               Copy
             </Button>
+            <Tooltip text="The notes, action items and transcript as Markdown" side="bottom">
+              <span data-testid="copy-markdown" className="inline-flex">
+              <Button
+                size="sm"
+                icon={<Copy size={13} />}
+                onClick={async () => {
+                  const ok = await copyText(noteMarkdown(note, (w) => (w ? shownName(w, me) : "")));
+                  onToast(ok ? { kind: "success", text: "Copied the whole note as Markdown" } : { kind: "error", text: "Couldn't copy" });
+                }}
+              >
+                Markdown
+              </Button>
+              </span>
+            </Tooltip>
             <DeleteNoteButton
               onDelete={async () => {
                 await api.deleteNote(note.id);
@@ -1041,9 +1207,18 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
           <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-brand-500 dark:text-brand-300">
             <Sparkles size={12} /> Summary
           </div>
-          {writing ? (
+          {(draft || !writing) && progress && (
+            <div className="mb-2">
+              <ProgressLine p={progress} />
+            </div>
+          )}
+          {draft ? (
+            <div data-testid="notes-draft" aria-live="off">
+              {isStructuredNotes(draft) ? <StructuredNotes src={draft} /> : <p className="text-[13.5px] leading-relaxed selectable">{draft}</p>}
+            </div>
+          ) : writing ? (
             <div data-testid="summary-writing" className="flex flex-col gap-2 py-1" aria-live="polite">
-              <span className="text-[13px] text-muted">Writing the summary and action items…</span>
+              <ProgressLine p={progress} fallback="Writing the summary and action items…" />
               <span className="h-2.5 w-11/12 animate-pulse rounded-full bg-[var(--glass-strong,rgba(127,127,127,0.18))]" />
               <span className="h-2.5 w-3/4 animate-pulse rounded-full bg-[var(--glass-strong,rgba(127,127,127,0.18))]" />
             </div>
@@ -1059,6 +1234,7 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
             </p>
           )}
         </div>
+        {note.transcript.length > 0 && !writing && <AskMeeting noteId={note.id} />}
         {info?.event && info.event.guests.length > 0 && note.summary && !writing && <FollowupDraftPanel noteId={note.id} onToast={onToast} />}
         {note.actionItems.length > 0 && (
           <div className="mt-4">
@@ -1102,12 +1278,42 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
             ))}
           </datalist>
         )}
+        <div className="mb-3 flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--glass)] px-2.5 py-1.5">
+            <Search size={13} className="shrink-0 text-faint" />
+            <input
+              data-testid="transcript-search"
+              aria-label="Search the transcript"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              placeholder="Search the transcript"
+              className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint"
+            />
+            {query && (
+              <>
+                <span data-testid="transcript-search-count" className="shrink-0 text-[11.5px] tabular-nums text-faint">
+                  {hits.length} {hits.length === 1 ? "line" : "lines"}
+                </span>
+                <button aria-label="Clear search" onClick={() => setQuery("")} className="shrink-0 rounded p-0.5 text-faint hover:text-[var(--fg)]">
+                  <X size={13} />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
         <div className="flex flex-col gap-2.5" data-testid="note-transcript">
-          <TranscriptRows segs={note.transcript} me={me} names={names} onRename={rename} guesses={info?.suggestions} />
+          <TranscriptRows segs={shown} me={me} names={names} onRename={rename} guesses={info?.suggestions} query={query.trim() || undefined} />
+          {query.trim() && hits.length === 0 && (
+            <p data-testid="transcript-search-empty" className="py-2 text-[13px] text-faint">
+              Nothing in this transcript matches “{query.trim()}”.
+            </p>
+          )}
         </div>
       </Card>
       )}
     </div>
+    </JumpCtx.Provider>
     </ColorCtx.Provider>
   );
 }

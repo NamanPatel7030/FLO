@@ -147,14 +147,27 @@ export function modelHears(m: Pick<LocalModel, "id" | "bestFor">, language: stri
 
 /** The note under the model list when some of your speech goes to another model (mirrors
  *  stt::route_model): Parakeet chosen while you also speak Hindi, the Hinglish model chosen while
- *  you speak English, or Hinglish going to the downloaded Hinglish model. Null when nothing moves. */
-export function routingNote(models: LocalModel[], s: Pick<Settings, "sttModel" | "language" | "autoLanguages">): string | null {
+ *  you speak English, or Hinglish going to the downloaded Hinglish model. Null when nothing moves.
+ *
+ *  English + Hindi speakers with the Hinglish model downloaded (mirrors stt::lineup): each sentence
+ *  is transcribed once, Hindi and Hinglish by the Hinglish model, English by the general one. */
+export function routingNote(models: LocalModel[], s: Pick<Settings, "sttModel" | "language" | "autoLanguages"> & Partial<Pick<Settings, "dictationHindi">>): string | null {
   const m = models.find((x) => x.id === s.sttModel);
   if (!m) return null;
   const hinglish = models.find((x) => x.bestFor === "Hinglish" && x.installed);
   if (s.language === "hi-en" && hinglish && hinglish.id !== m.id) return `Hinglish goes to ${hinglish.label}, made for it.`;
-  if (modelHears(m, s.language, s.autoLanguages ?? AUTO_LANGUAGES)) return null;
   const fb = FALLBACK_MODELS.map((id) => models.find((x) => x.id === id && x.installed)).find(Boolean);
+  const langs = s.autoLanguages ?? AUTO_LANGUAGES;
+  const enHi = s.language === "auto" && langs.includes("hi") && langs.every((l) => l === "en" || l === "hi") && (s.dictationHindi ?? "hinglish") !== "devanagari";
+  if (enHi && hinglish) {
+    if (hinglish.id === m.id) {
+      return fb
+        ? `${m.label} types your Hindi and Hinglish, ${fb.label} your English. Each sentence is transcribed once.`
+        : `${m.label} types everything, English included. Download Whisper Large v3 Turbo for sharper English.`;
+    }
+    if (!onlyLanguage(m)) return `${m.label} types your English, ${hinglish.label} your Hindi and Hinglish. Each sentence is transcribed once.`;
+  }
+  if (modelHears(m, s.language, langs)) return null;
   const only = onlyLanguage(m);
   if (!fb) return `${m.label} is only used for ${only === "en" ? "English" : "Hinglish"}. Download Whisper Large v3 Turbo for your other languages.`;
   return only === "en" ? `${m.label} types your English. Hindi, Hinglish and Gujarati go to ${fb.label}.` : `${m.label} types your Hinglish. Other languages go to ${fb.label}.`;

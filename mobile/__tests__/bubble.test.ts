@@ -16,6 +16,17 @@ describe('bubbleState', () => {
     expect(bubbleState(native(true, true), 'android')).toBe('on');
     expect(bubbleState(native(true, false), 'android')).toBe('paused');
   });
+  it('says so when Android has the switch on but is not running the service', () => {
+    const dead = { ...native(true, true), isServiceRunning: () => false };
+    expect(bubbleState(dead, 'android')).toBe('stalled');
+    // just after the app starts Android may still be connecting it
+    expect(bubbleState(dead, 'android', false)).toBe('on');
+    expect(bubbleState({ ...native(true, true), isServiceRunning: () => true }, 'android')).toBe('on');
+    // switched off in settings wins
+    expect(bubbleState({ ...native(false, true), isServiceRunning: () => false }, 'android')).toBe('off');
+    // an older installed build has no isServiceRunning: trust the setting
+    expect(bubbleState(native(true, true), 'android')).toBe('on');
+  });
   it('treats a throwing module as unavailable', () => {
     const broken = { isServiceOn: () => { throw new Error('x'); }, isEnabled: () => true };
     expect(bubbleState(broken, 'android')).toBe('unavailable');

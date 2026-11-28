@@ -84,11 +84,57 @@ spoken = {
 }
 # No Gujarati voice ships with macOS `say`, so Gujarati is not in this synthetic set.
 
+# The harder set (`… <out> hard` → hard.json): fast and slow speakers, a British voice, names and
+# numbers, Hindi with English words in the middle of a sentence (read by the Hindi voice, the way
+# people in Indian offices talk), a switch of language between sentences, one-breath replies and
+# 30-60 s dictations. (name, voice, lang, kind, text, words per minute)
+hard = [
+ ("x_en_fast", "Rishi", "en", "dictation", "Let's push the deployment to tomorrow morning and tell the QA team to rerun the regression suite.", 215),
+ ("x_en_slow", "Samantha", "en", "dictation", "I need three things from you: the signed contract, the updated pricing sheet, and the onboarding checklist.", 125),
+ ("x_en_uk", "Daniel", "en", "dictation", "Could you schedule a thirty minute call with the design team on Wednesday afternoon?", 175),
+ ("x_en_tech", "Rishi", "en", "dictation", "The API returns an error when the user ID is missing, so add a null check before the database query.", 180),
+ ("x_en_names", "Rishi", "en", "dictation", "Loop in Aditya, Meera and Karthik on the email thread about the Hyderabad office.", 165),
+ ("x_en_money", "Samantha", "en", "dictation", "The total comes to twelve hundred dollars, and the delivery is expected in the second week of June.", 165),
+ ("x_en_short1", "Samantha", "en", "assistant", "Yes, send it.", 165),
+ ("x_en_short2", "Rishi", "en", "assistant", "Open my inbox.", 165),
+ ("x_hi_fast", "Lekha", "hi", "dictation", "मुझे लगता है कि हमें यह काम अगले हफ्ते तक खत्म कर लेना चाहिए।", 205),
+ ("x_hi_q", "Lekha", "hi", "dictation", "आप कल कितने बजे ऑफिस पहुँचेंगे? मुझे आपसे कुछ ज़रूरी बात करनी है।", 165),
+ ("x_hi_slow", "Lekha", "hi", "dictation", "बैंक का काम आज नहीं हो पाया, कल फिर से जाना पड़ेगा।", 135),
+ ("x_hi_short", "Lekha", "hi", "assistant", "हाँ, ठीक है।", 165),
+ ("x_cs1", "Lekha", "hi-en", "dictation", "Maine client ko proposal bhej diya hai, ab hum unke feedback ka wait kar rahe hain.", 165),
+ ("x_cs2", "Lekha", "hi-en", "dictation", "Server down hai, isliye deployment kal subah karenge.", 165),
+ ("x_cs3", "Rishi", "hi-en", "dictation", "Design review ke baad hum pricing page update karenge, theek hai?", 165),
+ ("x_cs4", "Lekha", "hi-en", "dictation", "Meeting khatm ho gayi hai. Please send me the notes by evening.", 165),
+ ("x_cs5", "Lekha", "hi-en", "dictation", "Theek hai, I will call you back in ten minutes, abhi main drive kar raha hoon.", 165),
+ ("x_cs6", "Lekha", "hi-en", "dictation", "Is sprint mein humne login bug fix kiya aur dashboard ka naya design release kiya.", 185),
+ ("x_long_en", "Rishi", "en", "dictation", "Hi everyone, here is a quick summary of today's planning meeting. We agreed to ship the new onboarding flow by the end of the month. The design team will share final mockups on Tuesday. Engineering needs two more days to finish the payment integration. Marketing wants a short demo video before the launch. Please add your open questions to the shared document, and we will go through them on Friday morning.", 170),
+ ("x_long_hi", "Lekha", "hi", "dictation", "आज की मीटिंग में हमने तीन बातों पर चर्चा की। पहली बात यह है कि नया ऐप अगले महीने लॉन्च होगा। दूसरी बात यह है कि टीम को दो नए लोग चाहिए। तीसरी बात यह है कि बजट की मंज़ूरी अभी बाकी है। कृपया सब लोग शुक्रवार तक अपनी रिपोर्ट भेज दें।", 165),
+ ("x_long_cs", "Lekha", "hi-en", "dictation", "Aaj ke standup mein teen updates hain. Backend team ne payment API complete kar di hai. Frontend par abhi checkout page ka kaam chal raha hai. Testing kal se shuru hogi, aur release Friday ko plan hai. Agar koi blocker hai to mujhe Slack par message kar dena.", 165),
+]
 
-def render(out, name, voice, text):
+hard_roman = {
+    "x_hi_fast": "Mujhe lagta hai ki humein yeh kaam agle hafte tak khatm kar lena chahiye.",
+    "x_hi_q": "Aap kal kitne baje office pahunchenge? Mujhe aapse kuch zaroori baat karni hai.",
+    "x_hi_slow": "Bank ka kaam aaj nahin ho paya, kal phir se jaana padega.",
+    "x_hi_short": "Haan, theek hai.",
+    "x_long_hi": "Aaj ki meeting mein humne teen baaton par charcha ki. Pehli baat yeh hai ki naya app agle mahine launch hoga. Doosri baat yeh hai ki team ko do naye log chahiye. Teesri baat yeh hai ki budget ki manzoori abhi baaki hai. Kripya sab log shukravar tak apni report bhej dein.",
+}
+
+# what the Hindi voice is given to read for the code-switched clips
+hard_spoken = {
+    "x_cs1": "मैंने क्लाइंट को प्रपोज़ल भेज दिया है, अब हम उनके फीडबैक का वेट कर रहे हैं।",
+    "x_cs2": "सर्वर डाउन है, इसलिए डिप्लॉयमेंट कल सुबह करेंगे।",
+    "x_cs4": "मीटिंग खत्म हो गई है। Please send me the notes by evening.",
+    "x_cs5": "ठीक है, I will call you back in ten minutes, अभी मैं ड्राइव कर रहा हूँ।",
+    "x_cs6": "इस स्प्रिंट में हमने लॉगिन बग फिक्स किया और डैशबोर्ड का नया डिज़ाइन रिलीज़ किया।",
+    "x_long_cs": "आज के स्टैंडअप में तीन अपडेट्स हैं। बैकएंड टीम ने पेमेंट ए पी आई कम्प्लीट कर दी है। फ्रंटएंड पर अभी चेकआउट पेज का काम चल रहा है। टेस्टिंग कल से शुरू होगी, और रिलीज़ फ्राइडे को प्लान है। अगर कोई ब्लॉकर है तो मुझे स्लैक पर मैसेज कर देना।",
+}
+
+
+def render(out, name, voice, text, rate=RATE):
     aiff, wav = os.path.join(out, name + ".aiff"), os.path.join(out, name + ".wav")
     # -r: words per minute. The en_IN Siri voices default to ~300 wpm, twice a real speaker.
-    subprocess.run(["say", "-v", voice, "-r", RATE, "-o", aiff, text], check=True)
+    subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", aiff, text], check=True)
     subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, wav], check=True)
     os.remove(aiff)
     return wav
@@ -98,6 +144,15 @@ def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "/tmp/flo-dictation-clips"
     os.makedirs(out, exist_ok=True)
     man = []
+    if len(sys.argv) > 2 and sys.argv[2] == "hard":
+        for name, voice, lang, kind, text, rate in hard:
+            wav = render(out, name, voice, hard_spoken.get(name, text), rate)
+            man.append({"name": name, "voice": voice, "lang": lang, "kind": kind, "text": text, "alt": None, "wav": wav,
+                        "roman": hard_roman.get(name, text if lang == "hi-en" else None)})
+        with open(os.path.join(out, "hard.json"), "w") as f:
+            json.dump(man, f, ensure_ascii=False, indent=1)
+        print(f"{len(man)} hard clips in {out}")
+        return
     for name, voice, lang, kind, text, alt in clips:
         wav = render(out, name, voice, spoken.get(name, text))
         man.append({"name": name, "voice": voice, "lang": lang, "kind": kind, "text": text, "alt": alt, "wav": wav,

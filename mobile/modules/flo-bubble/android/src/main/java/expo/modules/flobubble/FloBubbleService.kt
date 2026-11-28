@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.ConnectivityManager
@@ -56,7 +57,11 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
   private var cfg = BubbleConfig()
 
   private var target: AccessibilityNodeInfo? = null
-  private var recognizer: SpeechRecognizer? = null
+  /** the open recognizer, and which listening run it belongs to */
+  private var ear: Ear? = null
+  private var hearing: Hearing? = null
+  private var candidates: List<FloEars.Candidate> = emptyList()
+  private var candidateAt = 0
   private var listening: String? = null // "dictate" | "ask"
   private var holding = false
   private var onDevice = false
@@ -85,7 +90,24 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
   private val destroyed = AtomicBoolean(false)
   private var tones: ToneGenerator? = null
 
-  private val hide = Runnable { if (!busy()) bubble?.hide() }
+  private val hide = Runnable {
+    // a field may have taken focus again while this waited (events arrive in any order)
+    if (busy()) return@Runnable
+    if (cfg.showWhen != "always" && focusedField() != null) return@Runnable
+    FloLog.d { "hide" }
+    bubble?.hide()
+  }
+  /** You stopped, but the recognizer never sent its final result: use what was heard so far. */
+  private val giveUpWaiting = Runnable {
+    val mode = listening ?: return@Runnable
+    FloLog.d { "no final result in time: finishing with what was heard" }
+    finish(mode, joined())
+  }
+  /** The recognizer never said it was ready: it's stuck. Try the next one. */
+  private val notReady = Runnable {
+    val h = hearing ?: return@Runnable
+    if (!h.alive) failed(h, SpeechRecognizer.ERROR_CLIENT)
+  }
   private val backToIdle = Runnable { if (listening == null && askCancel == null) bubble?.setState(FloOrb.State.IDLE) }
 
   private val prefsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -94,8 +116,11 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
   }
 
   override fun onServiceConnected() {
+    FloBubbleRunning.set(true)
     val w = getSystemService(WINDOW_SERVICE) as WindowManager
     cfg = Prefs.config(this)
+    FloLog.d { "connected sdk=${Build.VERSION.SDK_INT} enabled=${Prefs.enabled(this)} shown=${cfg.shown} showWhen=${cfg.showWhen}" }
+    FloDebug.install(this)
     // "Start on boot" off: if Android started us right after a restart, wait until Flo is opened
     if (!cfg.startOnBoot && SystemClock.elapsedRealtime() < BOOT_WINDOW_MS) Prefs.setBootPaused(this, true)
     bubble = FloBubble(this, w, this)
@@ -119,10 +144,10 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
       main.post {
         online = on
         bubble?.setOffline(!on)
-        if (on) flush()
+        if (on || FloNet.connected(this)) flush()
       }
     }
-    if (online) flush()
+    if (online || FloNet.connected(this)) flush()
   }
 
   override fun onInterrupt() {}
@@ -133,8 +158,17 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     island?.relayout()
   }
 
+  override fun onUnbind(intent: Intent?): Boolean {
+    FloBubbleRunning.set(false)
+    return super.onUnbind(intent)
+  }
+
   override fun onDestroy() {
+    FloBubbleRunning.set(false)
+    FloLog.d { "destroyed" }
     destroyed.set(true)
+    FloDebug.uninstall(this)
+    main.removeCallbacksAndMessages(null)
     Prefs.sp(this).unregisterOnSharedPreferenceChangeListener(prefsChanged)
     FloNet.unwatch(this, netWatch)
     stopRecognizer()
@@ -170,9 +204,32 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
 
   private fun showsIn(pkg: String?): Boolean = pkg != packageName && pkg != snoozedIn && cfg.showsIn(pkg)
 
+  /** Show the bubble for [field], resting clear of it. */
+  private fun showFor(field: AccessibilityNodeInfo) {
+    target = field
+    fit()
+    showNow()
+    // the keyboard sliding in usually moves the field: look again once it has settled
+    main.removeCallbacks(refit)
+    main.postDelayed(refit, 450)
+  }
+
+  private val refit = Runnable { fit() }
+
+  /** Tell the bubble where the field being typed in is (so its default spot doesn't cover your text). */
+  private fun fit() {
+    val t = target
+    if (t == null) { bubble?.avoid(null); return }
+    val r = Rect()
+    val ok = runCatching { t.refresh(); t.getBoundsInScreen(r); true }.getOrDefault(false)
+    bubble?.avoid(if (ok && !r.isEmpty) r else null)
+  }
+
   private fun showNow() {
     main.removeCallbacks(hide)
+    val was = bubble?.isShown == true
     bubble?.show(cfg)
+    if (!was) FloLog.d { "show: ${if (bubble?.isShown == true) "ok" else "FAILED (window not added)"}" }
   }
 
   private fun hideSoon() {
@@ -189,38 +246,84 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     }
     when (e.eventType) {
       AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-        val src = e.source ?: return
-        val pkg = src.packageName?.toString()
+        val src = e.source
+        val pkg = (src?.packageName ?: e.packageName)?.toString()
         if (pkg == packageName) return // Flo's own app has Ask and Dictate built in
+        if (pkg != null && isKeyboard(pkg)) return // tapping keys isn't leaving the field
         if (!showsIn(pkg)) { hideSoon(); return }
-        if (isTypingField(src)) {
-          target = src
-          showNow()
+        // The event's own node when it's a text field; else whatever field has the cursor now.
+        // (Android may hand us only the last of several focus events, and it can be the field's
+        // container rather than the field.)
+        val field = src?.takeIf { isTypingField(it) } ?: focusedField()
+        FloLog.d { "event ${type(e)} pkg=$pkg field=${field != null}" }
+        if (field != null) {
+          showFor(field)
         } else if (e.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED && cfg.showWhen == "typing") {
           hideSoon()
         }
       }
       AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
         val pkg = e.packageName?.toString()
-        if (pkg == SYSTEM_UI) return // the notification shade comes and goes over the app
-        if (snoozedIn != null && pkg != null && pkg != snoozedIn && pkg != packageName && !isKeyboard(pkg)) snoozedIn = null // another app: back again
+        // the notification shade and the keyboard come and go over the app: not a change of app
+        if (pkg == SYSTEM_UI) return
+        if (pkg != null && isKeyboard(pkg)) {
+          // the keyboard opened or closed: the field has probably moved
+          main.removeCallbacks(refit)
+          main.postDelayed(refit, 450)
+          return
+        }
+        // Our own overlay windows (the bubble, its caption, the island) announce themselves with
+        // Flo's package too. Only Flo's app coming to the front may hide the bubble; treating the
+        // bubble's own window as "Flo was opened" made it hide itself the moment it appeared.
+        if (pkg == packageName && ownOverlay(e)) return
+        if (snoozedIn != null && pkg != null && pkg != snoozedIn && pkg != packageName) snoozedIn = null // another app: back again
         if (pkg == packageName || !showsIn(pkg)) {
+          FloLog.d { "event window pkg=$pkg: not shown here" }
           if (!busy()) { main.removeCallbacks(hide); bubble?.hide() }
           return
         }
         // switched app or screen: keep the bubble if a text field is still focused there (or always)
-        val f = runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
-        if (f != null && isTypingField(f)) {
-          target = f
-          showNow()
+        val f = focusedField()
+        FloLog.d { "event window pkg=$pkg field=${f != null}" }
+        if (f != null) {
+          showFor(f)
         } else if (cfg.showWhen == "always") {
-          if (listening == null) target = null
+          if (listening == null) { target = null; fit() }
           showNow()
         } else {
           hideSoon()
         }
       }
     }
+  }
+
+  /**
+   * A window event with Flo's package that is one of the service's overlays, not Flo's app: its class
+   * isn't one of the app's (activities are com.flo.companion.*) and the app isn't the window in front.
+   */
+  private fun ownOverlay(e: AccessibilityEvent): Boolean {
+    val front = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+    return FloWindows.isOverlayEvent(packageName, e.className?.toString(), front)
+  }
+
+  private fun type(e: AccessibilityEvent): String = when (e.eventType) {
+    AccessibilityEvent.TYPE_VIEW_FOCUSED -> "focus"
+    AccessibilityEvent.TYPE_VIEW_CLICKED -> "click"
+    else -> "window"
+  }
+
+  /**
+   * The text field that has the cursor right now, or null. Asks the system first; apps whose toolkit
+   * doesn't answer that (some Compose and web views) fall back to the field we last saw focused, if it
+   * still is.
+   */
+  private fun focusedField(): AccessibilityNodeInfo? {
+    val f = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+      ?: runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+    if (f != null && isTypingField(f) && f.packageName?.toString() != packageName) return f
+    val t = target ?: return null
+    val still = runCatching { t.refresh() && t.isFocused && t.isVisibleToUser && isTypingField(t) }.getOrDefault(false)
+    return if (still) t else null
   }
 
   private fun isTypingField(n: AccessibilityNodeInfo): Boolean = n.isEditable && !n.isPassword
@@ -340,14 +443,8 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     main.removeCallbacks(backToIdle)
     online = FloNet.online(this)
     offlineSpeech = !online || SystemClock.uptimeMillis() < deviceUntil
-    val choice = FloSpeech.create(this, cfg, offlineSpeech)
-    if (choice == null) {
-      fail("Speech recognition isn't available. Install or update Speech Services by Google.")
-      return false
-    }
-    val r = choice.recognizer
-    recognizer = r
-    onDevice = choice.onDevice
+    candidates = FloDebug.candidates(FloEars.candidates(this, cfg, offlineSpeech))
+    candidateAt = 0
     listening = mode
     holding = hold
     heard = ""
@@ -359,6 +456,13 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     emptyRuns = 0
     formatting = cfg.punctuation && !formattingRefused
     formattingRetried = false
+    FloLog.d { "listen mode=$mode hold=$hold offline=$offlineSpeech lang=${cfg.langTag} candidates=${candidates.joinToString { it.key }}" }
+    if (!openEar(mode)) {
+      listening = null
+      stopRecognizer()
+      fail(if (candidates.isEmpty()) "Speech recognition isn't available. Install or update Speech Services by Google." else "Couldn't start the microphone.")
+      return false
+    }
     bubble?.setState(FloOrb.State.LISTENING, modeColor(mode))
     bubble?.haptic(HapticFeedbackConstants.VIRTUAL_KEY)
     tone(ToneGenerator.TONE_PROP_BEEP)
@@ -372,45 +476,96 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
         },
       )
     }
-    r.setRecognitionListener(object : RecognitionListener {
-      override fun onReadyForSpeech(params: Bundle?) {}
-      override fun onBeginningOfSpeech() {}
-      override fun onRmsChanged(rmsdB: Float) {
-        if (recognizer === r) bubble?.level(rmsdB)
-      }
-      override fun onBufferReceived(buffer: ByteArray?) {}
-      override fun onEndOfSpeech() {
-        // stops at a pause: the recognizer heard you stop; it will deliver the result next
-        if (recognizer === r && !continuous) bubble?.setState(FloOrb.State.THINKING, modeColor(mode))
-      }
-      override fun onEvent(eventType: Int, params: Bundle?) {}
-      override fun onPartialResults(b: Bundle?) {
-        if (recognizer !== r) return
-        b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
-          heard = it
-          if (cfg.preview) bubble?.caption(joined(it))
-        }
-      }
-      override fun onResults(b: Bundle?) {
-        if (recognizer !== r) return
-        val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() } ?: heard
-        main.post { segmentDone(r, mode, text) }
-      }
-      override fun onError(error: Int) {
-        if (recognizer !== r) return
-        failed(r, mode, error)
-      }
-    })
-    if (!beginSession(r)) {
-      listening = null; stopRecognizer(); fail("Couldn't start the microphone.")
-      return false
-    }
     return true
   }
 
+  /** The recognizer's callbacks for one listening run; stale ones (an earlier run or recognizer) are ignored. */
+  private inner class Hearing(val mode: String) : RecognitionListener {
+    var ear: Ear? = null
+    /** the recognizer answered at least once */
+    var alive = false
+    private val current: Boolean get() = hearing === this && this@FloBubbleService.ear === ear
+    override fun onReadyForSpeech(params: Bundle?) { alive = true; if (current) FloLog.d { "ready (${ear?.name})" } }
+    override fun onBeginningOfSpeech() { alive = true }
+    override fun onRmsChanged(rmsdB: Float) {
+      alive = true
+      if (current) bubble?.level(rmsdB)
+    }
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {
+      // stops at a pause: the recognizer heard you stop; it will deliver the result next
+      if (!current || continuous) return
+      bubble?.setState(FloOrb.State.THINKING, modeColor(mode))
+      main.removeCallbacks(giveUpWaiting)
+      main.postDelayed(giveUpWaiting, RESULT_WAIT_MS)
+    }
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+    override fun onPartialResults(b: Bundle?) {
+      if (!current) return
+      alive = true
+      b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
+        heard = it
+        if (cfg.preview) bubble?.caption(preview(joined(it)))
+      }
+    }
+    override fun onResults(b: Bundle?) {
+      if (!current) return
+      alive = true
+      val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() } ?: heard
+      FloLog.d { "result chars=${text.length}" }
+      main.post { segmentDone(this, text) }
+    }
+    override fun onError(error: Int) {
+      if (!current) return
+      FloLog.d { "error $error (${ear?.name})" }
+      failed(this, error)
+    }
+  }
+
+  /** Open the next recognizer that will start, from [candidateAt] on. False when none does. */
+  private fun openEar(mode: String): Boolean {
+    main.removeCallbacks(notReady)
+    while (candidateAt < candidates.size) {
+      val cand = candidates[candidateAt]
+      val h = Hearing(mode)
+      val e = FloDebug.ear(h) ?: FloEars.open(this, cand, h)
+      if (e != null) {
+        h.ear = e
+        hearing = h
+        ear = e
+        onDevice = e.onDevice
+        if (beginSession(e)) {
+          FloLog.d { "recognizer ${e.name}" }
+          main.postDelayed(notReady, READY_WAIT_MS)
+          return true
+        }
+        e.close()
+        ear = null
+        hearing = null
+      }
+      FloLog.d { "recognizer ${cand.key} wouldn't start" }
+      FloEars.markBad(cand, cfg.langTag)
+      candidateAt++
+    }
+    return false
+  }
+
+  /** The current recognizer can't do it: move on to the next one. False when there is none left. */
+  private fun nextEar(mode: String, blame: Boolean): Boolean {
+    candidates.getOrNull(candidateAt)?.let { if (blame) FloEars.markBad(it, cfg.langTag) }
+    stopRecognizer()
+    candidateAt++
+    // don't keep someone waiting while every recognizer on the phone is tried in turn
+    if (SystemClock.uptimeMillis() - sessionStart > SWITCH_WINDOW_MS) return false
+    return openEar(mode)
+  }
+
+  /** The caption: what was heard, in the letters it will be typed in. */
+  private fun preview(text: String): String = if (cfg.romanize) FloRoman.hinglish(text) else text
+
   /** One recognizer session (continuous listening chains several). */
-  private fun beginSession(r: SpeechRecognizer): Boolean =
-    runCatching { r.startListening(FloSpeech.intent(this, cfg, offlineSpeech, continuous, formatting)) }.isSuccess
+  private fun beginSession(e: Ear): Boolean =
+    e.start(FloDebug.intent(this, FloSpeech.intent(this, cfg, offlineSpeech || e.onDevice, continuous, formatting)))
 
   /** What was heard in earlier sessions plus [latest]. */
   private fun joined(latest: String = heard): String =
@@ -421,8 +576,9 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
    * a new session, so a pause never cuts you off; after two silent sessions in a row with nothing new
    * (tap mode only), or 5 minutes, stop by itself.
    */
-  private fun segmentDone(r: SpeechRecognizer, mode: String, text: String) {
-    if (listening != mode || recognizer !== r) return
+  private fun segmentDone(h: Hearing, text: String) {
+    val mode = h.mode
+    if (listening != mode || hearing !== h) return
     if (text.isNotBlank()) {
       if (acc.isNotEmpty()) acc.append(' ')
       acc.append(text.trim())
@@ -431,7 +587,8 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     heard = ""
     val longEnough = SystemClock.uptimeMillis() - sessionStart > MAX_LISTEN_MS
     if (continuous && !stopping && !longEnough && (holding || emptyRuns < 2)) {
-      if (beginSession(r)) return
+      val e = ear
+      if (e != null && beginSession(e)) return
     }
     finish(mode, acc.toString())
   }
@@ -441,34 +598,51 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     val mode = listening ?: return
     lastStopAt = SystemClock.uptimeMillis()
     stopping = true
-    runCatching { recognizer?.stopListening() }
+    FloLog.d { "stop" }
+    ear?.stop()
     bubble?.setState(FloOrb.State.THINKING, modeColor(mode))
+    // most recognizers answer within a few hundred ms; one that never does must not leave you waiting
+    main.removeCallbacks(giveUpWaiting)
+    main.postDelayed(giveUpWaiting, if (heard.isBlank() && acc.isEmpty()) RESULT_WAIT_MS else STOP_WAIT_MS)
     // Ask only (never Dictate): read the visible screen now, so the answer fits the conversation
     // you're in. Never password fields; sent once with this question. See FloScreen.
     askScreen = if (mode == "ask") readScreen() else null
   }
 
   private fun stopRecognizer() {
-    val r = recognizer ?: return
-    recognizer = null
-    runCatching { r.cancel() }
-    runCatching { r.destroy() }
+    main.removeCallbacks(giveUpWaiting)
+    main.removeCallbacks(notReady)
+    val e = ear
+    ear = null
+    hearing = null
+    e?.close()
   }
 
-  private fun failed(r: SpeechRecognizer, mode: String, error: Int) {
+  private fun failed(h: Hearing, error: Int) {
+    val mode = h.mode
     main.post {
-      if (listening != mode || recognizer !== r) return@post
+      if (listening != mode || hearing !== h) return@post
       val silence = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
       // a pause between sentences while you keep going: the next session carries on
-      if (continuous && !stopping && silence) { segmentDone(r, mode, heard); return@post }
+      if (continuous && !stopping && silence) { segmentDone(h, heard); return@post }
       // a recognizer that can't format this language: ask again without punctuation, once
       if (formatting && !formattingRetried && heard.isBlank() && acc.isEmpty() && FloSpeech.missingPack(error)) {
         formattingRetried = true
         formatting = false
         formattingRefused = true
-        if (beginSession(r)) return@post
+        val e = ear
+        if (e != null && beginSession(e)) return@post
       }
       if (joined().isNotBlank()) { finish(mode, joined()); return@post }
+      // nothing heard yet and this recognizer can't do the job (not allowed, no such language, not
+      // answering, or no network): the next one on the phone takes over, without bothering you
+      if (!stopping) {
+        val net = FloSpeech.networkError(error) && !onDevice
+        if (net) deviceUntil = SystemClock.uptimeMillis() + 5 * 60_000L
+        // no network, or no language pack while offline: not this recognizer's fault, don't hold it against it
+        val blame = !net && !(offlineSpeech && FloSpeech.missingPack(error))
+        if ((net || FloEars.unusable(error)) && nextEar(mode, blame)) return@post
+      }
       val wasOnDevice = onDevice
       listening = null
       stopRecognizer()
@@ -493,7 +667,8 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
 
   /** Tidy what was said (FloCleanup), as you chose. */
   private fun cleaned(raw: String): String =
-    if (cfg.cleanup) FloCleanup.clean(raw, cfg.langTag, cfg.punctuation, cfg.words) else raw.trim()
+    if (cfg.cleanup) FloCleanup.clean(raw, cfg.langTag, cfg.punctuation, cfg.words, cfg.romanize)
+    else (if (cfg.romanize) FloRoman.hinglish(raw) else raw).trim()
 
   private fun finish(mode: String, raw: String) {
     main.post {
@@ -501,9 +676,11 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
       listening = null
       stopRecognizer() // the microphone is closed from here on
       val text = cleaned(raw)
+      FloLog.d { "finish mode=$mode chars=${text.length}" }
       if (text.isBlank()) { fail("Didn't catch that. Try again."); return@post }
       if (mode == "dictate") {
         val typed = insert(text)
+        FloLog.d { "insert typed=$typed" }
         Prefs.addHistory(this, if (typed) "dictate" else "copied", text)
         done(if (typed) null else "Copied. Paste it anywhere.")
       } else {
@@ -607,7 +784,10 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     val screen = askScreen ?: readScreen() // the recognizer ended before you let go
     askScreen = null
     cancelAsk()
-    if (!FloNet.online(this)) { keepForLater(question, screen); return }
+    // no network at all: keep it. Anything else is worth trying (the server may be on this Wi-Fi even
+    // when the internet isn't); a request that can't get through keeps the question too.
+    if (!FloNet.connected(this)) { FloLog.d { "ask: no network, kept for later" }; keepForLater(question, screen); return }
+    FloLog.d { "ask: sending (screen=${screen != null})" }
     val cancel = AtomicBoolean(false)
     askCancel = cancel
     island?.askPending(question)
@@ -626,6 +806,7 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
       main.post {
         if (cancel.get()) return@post
         result.onSuccess { a ->
+          FloLog.d { "ask: answered cloud=${a.cloud} chars=${a.text.length} field=${target != null}" }
           Prefs.addHistory(this, "ask", question, a.text, a.cloud)
           // type the answer straight into the field you were in; show it with Insert / Copy only
           // when the field can't take it (closed, or an app that ignores typing)
@@ -638,6 +819,7 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
             bubble?.setState(FloOrb.State.IDLE)
           }
         }.onFailure { e ->
+          FloLog.d { "ask: failed (${e.javaClass.simpleName})" }
           if (e is FloAsk.Offline) { keepForLater(question, screen); return@post }
           val id = sentId
           val msg = e.message?.takeIf { it.isNotBlank() } ?: "Something went wrong. Try again."
@@ -663,7 +845,7 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     if (!flushing.compareAndSet(false, true)) return
     bg.execute {
       try {
-        while (!destroyed.get() && FloNet.online(this)) {
+        while (!destroyed.get() && FloNet.connected(this)) {
           val item = Prefs.takeNext(this) ?: break
           val q = item.optString("text").takeIf { it.isNotBlank() } ?: continue
           var sentId: String? = null
@@ -688,14 +870,43 @@ class FloBubbleService : AccessibilityService(), FloBubble.Listener {
     }
   }
 
+  /** Debug builds only (FloDebug): the listening run's callbacks, to script a recognizer. */
+  internal fun debugHearing(): RecognitionListener? = hearing
+
   private companion object {
     const val SYSTEM_UI = "com.android.systemui"
     /** Connected this soon after boot = Android started us after a restart. */
     const val BOOT_WINDOW_MS = 4 * 60_000L
+    /** After you stop: how long to wait for the recognizer's final words when it already heard some. */
+    const val STOP_WAIT_MS = 1_800L
+    /** ... and when it has shown nothing yet (a short phrase is often only delivered at the end). */
+    const val RESULT_WAIT_MS = 5_000L
+    /** Moving on to another recognizer is only worth it this soon after you started talking. */
+    const val SWITCH_WINDOW_MS = 5_000L
+    /** A recognizer that hasn't said "ready" (or anything) by now is stuck. */
+    const val READY_WAIT_MS = 4_000L
     /** Continuous listening stops by itself after this long. */
     const val MAX_LISTEN_MS = 5 * 60_000L
     /** Android 11+ has distinct confirm / reject haptics; older phones get the nearest ones. */
     val CONFIRM: Int = if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.KEYBOARD_TAP
     val REJECT: Int = if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
   }
+}
+
+/**
+ * Is the service connected right now? The app's process is the service's process, so a plain flag
+ * tells the app (FloBubbleModule.isServiceRunning) when Android has the switch on but isn't running it.
+ */
+internal val FloBubbleRunning = AtomicBoolean(false)
+
+/** Rules about windows that need no Android object (unit-tested in FloWindowsTest). */
+internal object FloWindows {
+  /**
+   * Is a window event from Flo's [own] package one of the service's overlay windows (true) or Flo's
+   * app (false)? [className]: the event's class, [front]: the package of the window in front.
+   * Without this check the bubble hid itself the moment it appeared: its own window's event looked
+   * like "Flo was opened".
+   */
+  fun isOverlayEvent(own: String, className: String?, front: String?): Boolean =
+    className?.startsWith("$own.") != true && front != own
 }

@@ -61,11 +61,16 @@ internal object FloCleanup {
 
   private fun englishish(lang: String?) = lang == null || lang.lowercase().startsWith("en")
 
-  /** Clean one dictation. [lang]: the recognizer's tag (null = the phone's language). */
-  fun clean(raw: String, lang: String?, punctuation: Boolean, words: List<String>): String {
+  /**
+   * Clean one dictation. [lang]: the recognizer's tag (null = the phone's language). [romanize]:
+   * Hinglish, so Hindi heard in Devanagari is written in English letters first (FloRoman).
+   */
+  fun clean(raw: String, lang: String?, punctuation: Boolean, words: List<String>, romanize: Boolean = false): String {
     var s = raw.replace(SPACE, " ").trim()
     if (s.isEmpty()) return ""
-    val tag = lang?.lowercase()
+    if (romanize) s = FloRoman.settle(FloRoman.hinglish(s))
+    // Hinglish is typed like English: capitals, "I", a full stop (never a danda)
+    val tag = if (romanize) "en-in" else lang?.lowercase()
     if (tag?.startsWith("gu") == true) s = s.replace('।', '.').replace('॥', '.')
 
     for ((rx, nl) in BREAK_RX) s = rx.replace(s) { nl }
@@ -89,7 +94,7 @@ internal object FloCleanup {
     }
     s = tidy(s)
     if (s.isEmpty()) return ""
-    if (englishish(lang)) s = LONE_I.replace(s) { "I" }
+    if (englishish(tag)) s = LONE_I.replace(s) { "I" }
     s = CAPS.replace(s) { m -> m.groupValues[1] + m.groupValues[2].uppercase() }
 
     if (punctuation) {

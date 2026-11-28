@@ -756,7 +756,8 @@ pub fn account_google_start(st: State<Shared>) -> R<serde_json::Value> {
 #[tauri::command]
 pub async fn account_exchange(st: State<'_, Shared>, code: String, state: Option<String>) -> R<AccountUser> {
     crate::account::allow_host(st.inner());
-    crate::account::exchange(st.inner(), &code, state.as_deref()).await.map_err(e)
+    // typed into the sign-in screen: bound to the sign-in started here by its verifier
+    crate::account::exchange(st.inner(), &code, state.as_deref(), false).await.map_err(e)
 }
 
 #[tauri::command(async)]
@@ -1171,6 +1172,20 @@ pub async fn start_event_notes(st: State<'_, Shared>, occurrence: String) -> R<N
     let st = st.inner().clone();
     let ev = crate::google::cached_events(&st).into_iter().find(|x| crate::google::alert_id(x) == occurrence).ok_or_else(|| "That meeting is no longer on your calendar".to_string())?;
     tauri::async_runtime::spawn_blocking(move || meeting::start_for_event(st, &ev, false, 1)).await.map_err(e)?.map_err(e)
+}
+
+/// A question about one meeting, answered from its transcript only.
+#[tauri::command]
+pub async fn meeting_ask(st: State<'_, Shared>, note_id: String, question: String) -> R<String> {
+    meeting::ask(st.inner(), &note_id, &question).await.map_err(e)
+}
+
+/// What Flo is doing with a stopped meeting right now (transcribing the last clips, naming
+/// speakers, writing the notes); None when it's done.
+#[tauri::command]
+pub fn meeting_progress(st: State<Shared>, note_id: String) -> R<Option<meeting::Progress>> {
+    let _ = st;
+    Ok(meeting::progress(&note_id))
 }
 
 /// A follow-up email to the meeting's guests, as a draft (Flo never sends it).

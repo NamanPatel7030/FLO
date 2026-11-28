@@ -7,12 +7,13 @@ interface CleanCase {
   lang?: string;
   words?: string[];
   punctuation?: boolean;
+  romanize?: boolean;
 }
 
 describe('cleanDictation (shared cases with FloCleanup.kt)', () => {
   for (const c of cases.clean as CleanCase[]) {
     it(JSON.stringify(c.in), () => {
-      expect(cleanDictation(c.in, { lang: c.lang ?? null, punctuation: c.punctuation ?? true, words: c.words ?? [] })).toBe(c.out);
+      expect(cleanDictation(c.in, { lang: c.lang ?? null, punctuation: c.punctuation ?? true, words: c.words ?? [], romanize: c.romanize ?? false })).toBe(c.out);
     });
   }
 });

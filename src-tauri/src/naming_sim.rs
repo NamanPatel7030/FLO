@@ -493,7 +493,7 @@ fn autonotes_e2e_sim() {
                 let invented: Vec<&String> = bold.iter().filter(|b| !allowed.contains(&b.as_str()) && !b.starts_with("Speaker ")).collect();
                 let owners: Vec<String> = p.action_items.iter().filter_map(|a| crate::meeting::split_owner(a).0).collect();
                 let bad_owner: Vec<&String> = owners.iter().filter(|o| !allowed.contains(&o.as_str()) && !o.starts_with("Speaker ")).collect();
-                if sections.first().map(String::as_str) != Some("Overview") || !sections.iter().any(|x| x == "Key points") {
+                if !matches!(sections.first().map(String::as_str), Some("TL;DR") | Some("Overview")) || !sections.iter().any(|x| x == "Key points") {
                     failures.push(format!("notes sections {sections:?}"));
                 }
                 if !p.summary.contains('[') {

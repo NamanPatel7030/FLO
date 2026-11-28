@@ -131,13 +131,13 @@ describe('gestures and modes', () => {
 
 describe('speechLang', () => {
   it('auto lets the recognizer detect English, Hindi and Gujarati', () => {
-    expect(speechLang('auto')).toEqual({ tag: null, detect: ['en-IN', 'hi-IN', 'gu-IN'] });
+    expect(speechLang('auto')).toEqual({ tag: null, detect: ['en-IN', 'hi-IN', 'gu-IN'], romanize: false });
   });
   it('Hinglish types in Latin letters through Indian English', () => {
-    expect(speechLang('hinglish')).toEqual({ tag: 'en-IN', detect: [] });
+    expect(speechLang('hinglish')).toEqual({ tag: 'en-IN', detect: [], romanize: true });
   });
   it('a fixed language passes straight through', () => {
-    expect(speechLang('hi-IN')).toEqual({ tag: 'hi-IN', detect: [] });
+    expect(speechLang('hi-IN')).toEqual({ tag: 'hi-IN', detect: [], romanize: false });
   });
 });
 
@@ -152,6 +152,8 @@ describe('toNative', () => {
     expect(n.visible).toBe(true);
     expect(toNative(s({ theme: 'custom', accent: '#1f9d6b' }), '#7a6cff').accent).toBe('#1f9d6b');
     expect(toNative(s({ language: 'hinglish' }), null).langTag).toBe('en-IN');
+    expect(toNative(s({ language: 'hinglish' }), null).romanize).toBe(true);
+    expect(toNative(s({ language: 'hi-IN' }), null).romanize).toBe(false);
     expect(toNative(s(), null).accent).toBe('#2f8cff');
   });
   it('sizes get smaller than the old 56dp buttons', () => {

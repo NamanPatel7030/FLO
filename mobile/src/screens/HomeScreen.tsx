@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { AppState, FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
+import { bubble, STALL_GRACE_MS } from '../lib/bubble';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { isMuted } from '../lib/kinds';
 import { useFlo } from '../state/FloContext';
@@ -20,6 +21,41 @@ import { InboxRow } from './InboxRow';
 import { OfflinePill } from '../ui/OfflinePill';
 import { PresenceCard } from './PresenceCard';
 import { layoutNext } from '../ui/motion';
+
+/** While the voice bubble has never been switched on: one row on Home that leads to its switch. */
+function BubblePromo({ onPress }: { onPress: () => void }) {
+  const [state, setState] = useState(() => bubble.state());
+  useEffect(() => {
+    // back from Android's Accessibility screen: it may be on now
+    const sub = AppState.addEventListener('change', (s) => s === 'active' && setState(bubble.state()));
+    // whether Android really runs it is only known a few seconds after the app starts
+    const t = setTimeout(() => setState(bubble.state()), STALL_GRACE_MS + 500);
+    return () => {
+      sub.remove();
+      clearTimeout(t);
+    };
+  }, []);
+  if (state !== 'off' && state !== 'stalled') return null;
+  const stalled = state === 'stalled';
+  return (
+    <Pressable testID="home-bubble" accessibilityRole="button" onPress={onPress} style={{ marginBottom: 14 }}>
+      <GlassCard radius={22} tint={stalled ? colors.amber : colors.sky} strong style={styles.needs}>
+        <View style={[styles.needsIcon, !stalled && { backgroundColor: colors.dark ? 'rgba(102,206,255,0.12)' : 'rgba(47,140,255,0.1)' }]}>
+          <Icon name="mic" size={20} color={stalled ? colors.amber : colors.sky} />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.needsTitle}>{stalled ? 'The Flo bubble stopped' : 'Type with your voice in any app'}</Text>
+          <Text style={type.small}>
+            {stalled
+              ? 'Android switched it off in the background. Tap to turn it back on.'
+              : 'Turn on the Flo bubble: tap it beside any text field and just talk. English, Hindi or Hinglish.'}
+          </Text>
+        </View>
+        <Icon name="chevron" size={18} color={colors.inkMuted} />
+      </GlassCard>
+    </Pressable>
+  );
+}
 
 function greeting(d = new Date()): string {
   const h = d.getHours();
@@ -145,6 +181,13 @@ export function HomeScreen({ onSettings, onVoice, onNeedsYou, onTodos }: { onSet
               </GlassCard>
             </Pressable>
           </View>
+
+          <BubblePromo
+            onPress={() => {
+              tap();
+              onSettings();
+            }}
+          />
 
           {computer.needsYouCount > 0 && onNeedsYou && (
             <Pressable testID="home-needs-you" accessibilityRole="button" onPress={onNeedsYou} style={{ marginBottom: 14 }}>

@@ -9,8 +9,8 @@ import org.json.JSONObject
  * What the bubble needs from the app: the paired server + device token, the user's on/off switch and
  * the bubble's settings (BubbleConfig). Plus what the bubble keeps itself: where it rests, questions
  * said while offline (sent when the phone is back online) and a short history of recent dictations
- * and answers. App-private storage; the token only allows this phone's own requests and is revoked
- * when unpaired.
+ * and answers. App-private storage, left out of backups; the device token is additionally encrypted
+ * with a Keystore key (FloVault). It only allows this phone's own requests and is revoked when unpaired.
  */
 internal object Prefs {
   const val FILE = "flo_bubble"
@@ -22,18 +22,45 @@ internal object Prefs {
 
   fun sp(c: Context): SharedPreferences = c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
+  /**
+   * The device token is stored encrypted (FloVault, Android Keystore); only if this phone's Keystore
+   * is unusable does it fall back to the app-private file as before, so Ask keeps working.
+   */
   fun setSession(c: Context, server: String?, token: String?) {
     sp(c).edit().apply {
+      remove("token") // 0.8 and earlier kept it in plain text
       if (server.isNullOrBlank() || token.isNullOrBlank()) {
-        remove("server"); remove("token")
+        remove("server"); remove(KEY_TOKEN)
       } else {
-        putString("server", server.trimEnd('/')); putString("token", token)
+        putString("server", server.trimEnd('/'))
+        val sealed = FloVault.seal(token)
+        if (sealed != null) putString(KEY_TOKEN, sealed) else { remove(KEY_TOKEN); putString("token", token) }
       }
     }.apply()
+    synchronized(tokenLock) { tokenFor = null; tokenPlain = null }
   }
 
+  private const val KEY_TOKEN = "token_enc"
+  private val tokenLock = Any()
+  private var tokenFor: String? = null
+  private var tokenPlain: String? = null
+
   fun server(c: Context): String? = sp(c).getString("server", null)
-  fun token(c: Context): String? = sp(c).getString("token", null)
+
+  fun token(c: Context): String? {
+    val p = sp(c)
+    val sealed = p.getString(KEY_TOKEN, null)
+    if (sealed != null) {
+      synchronized(tokenLock) {
+        if (tokenFor != sealed) { tokenPlain = FloVault.open(sealed); tokenFor = sealed }
+        return tokenPlain
+      }
+    }
+    // written by 0.8 or earlier (or the Keystore is unusable): move it into the vault now
+    val legacy = p.getString("token", null) ?: return null
+    FloVault.seal(legacy)?.let { p.edit().putString(KEY_TOKEN, it).remove("token").apply() }
+    return legacy
+  }
 
   fun setEnabled(c: Context, on: Boolean) = sp(c).edit().putBoolean(KEY_ENABLED, on).apply()
   fun enabled(c: Context): Boolean = sp(c).getBoolean(KEY_ENABLED, true)

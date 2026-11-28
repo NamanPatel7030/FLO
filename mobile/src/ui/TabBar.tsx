@@ -116,7 +116,8 @@ const styles = themed(() =>
       height: 66,
       borderRadius: 26,
       paddingHorizontal: 6,
-      backgroundColor: colors.dark ? 'rgba(14,20,30,0.86)' : 'rgba(255,255,255,0.88)',
+      // web blurs what's behind the bar; Android can't, so there it is solid (text must not show through)
+      backgroundColor: Platform.OS === 'web' ? (colors.dark ? 'rgba(14,20,30,0.86)' : 'rgba(255,255,255,0.88)') : colors.dark ? '#0e141e' : '#ffffff',
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: colors.glassBorder,
       shadowColor: '#2b2370',

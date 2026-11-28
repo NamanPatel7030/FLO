@@ -319,6 +319,18 @@ pub struct LevelEvent {
     pub rms: f32,
 }
 
+/// The reply so far of an answer that is still streaming in.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantDelta {
+    /// the id the finished `AssistantResponse` will have
+    pub id: String,
+    pub query: String,
+    pub reply: String,
+    /// where it is shown: "notch"
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscriptEvent {
     pub text: String,
@@ -963,6 +975,9 @@ pub mod ev {
     pub const LEVEL: &str = "flo://level";
     pub const TRANSCRIPT: &str = "flo://transcript";
     pub const ASSISTANT: &str = "flo://assistant";
+    /// the reply so far of an answer that is still being written (assistant.rs `Live`); the
+    /// finished answer follows on ASSISTANT with the same id
+    pub const ASSISTANT_DELTA: &str = "flo://assistant-delta";
     /// an exchange was added to the Assistant history (any source; the notch card listens to
     /// ASSISTANT, the dashboard's Assistant page to both)
     pub const ASSISTANT_LOG: &str = "flo://assistant-log";

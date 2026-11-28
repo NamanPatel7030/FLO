@@ -18,6 +18,19 @@ internal object FloNet {
     return usable(caps)
   }
 
+  /**
+   * There is a network to try: Wi-Fi or mobile data that offers internet, validated or not. Flo's
+   * server may be on the same Wi-Fi as a network without internet access (a computer at home), and a
+   * phone's "validated" flag also drops for a few seconds now and then: neither is a reason not to
+   * try. A request that then fails keeps the question for later (FloAsk.Offline).
+   */
+  fun connected(c: Context): Boolean {
+    val cm = c.getSystemService(ConnectivityManager::class.java) ?: return true
+    val n = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(n) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  }
+
   private fun usable(caps: NetworkCapabilities) =
     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
 

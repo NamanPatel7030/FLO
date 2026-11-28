@@ -8,6 +8,10 @@
 //!   and Hindi), mixes the two tracks the way real calls sound (headphones, laptop-speaker echo at
 //!   -10/-20 dB, the call app playing your voice back, overlaps, long silences, a 20-minute run)
 //!   and checks text, speaker labels, ordering, timestamps, lost speech and duplicates.
+//!   `FLO_SIM_SEG=legacy` runs the sentence policy meetings had before (a 0.7 s pause, 8 s at
+//!   most) for a before/after on the same audio and engine. Live lag is modelled with a virtual
+//!   clock: audio arrives in real time, each clip waits for the worker and takes as long as its
+//!   decode really took.
 // the scenario tools are used by the harness test only
 #![cfg_attr(not(test), allow(dead_code))]
 use crate::meeting::{apply_call_labels, insert_sorted, YOU};
@@ -65,11 +69,15 @@ pub struct SimOpts {
     pub drain_slices: usize,
     /// language for both tracks (None = auto, as with Settings → Language "auto")
     pub lang: Option<String>,
+    /// the sentence policy of both tracks (None = the live one, per track)
+    pub seg: Option<crate::livetx::SegCfg>,
 }
 
 impl Default for SimOpts {
     fn default() -> Self {
-        Self { drain_slices: 1, lang: None }
+        // FLO_SIM_SEG=legacy: the policy before (0.7 s pause, 8 s cap), for before/after runs
+        let legacy = std::env::var("FLO_SIM_SEG").is_ok_and(|v| v == "legacy");
+        Self { drain_slices: 1, lang: None, seg: legacy.then(crate::livetx::SegCfg::default) }
     }
 }
 
@@ -81,14 +89,25 @@ pub struct SimOut {
     pub wall_secs: f64,
     pub audio_secs: f64,
     pub removed: usize,
+    /// paragraphs after the post-meeting polish (`meeting_polish::paragraphs`)
+    pub paragraphs: usize,
+    /// seconds of transcription still queued when the audio ended (virtual clock)
+    pub drain_secs: f64,
+    /// mean length of the clips sent to speech-to-text
+    pub clip_secs: f64,
 }
 
 /// Run both tracks through the meeting pipeline, as the live loop does (same order, same code).
 pub fn simulate<T: Transcriber>(stt: T, embedder: Option<Arc<Embedder>>, mic: &[f32], call: Option<&[f32]>, o: &SimOpts) -> SimOut {
     let t = std::time::Instant::now();
     let dual = call.is_some();
-    let mut cap = Capture::new(dual);
+    let mut cap = match o.seg {
+        Some(cfg) => Capture::with_seg(dual, cfg),
+        None => Capture::new(dual),
+    };
     let mut p = Processor::new(stt, dual, vec![], o.lang.clone());
+    // virtual clock: when the transcription worker is free again (seconds of meeting time)
+    let mut free_at = 0.0f64;
     p.embedder = embedder.clone();
     // FLO_SIM_HINDI=devanagari|english|hinglish (default: Hinglish, as in the app)
     p.hindi = stt::HindiScript::from_setting(&std::env::var("FLO_SIM_HINDI").unwrap_or_default());
@@ -120,14 +139,24 @@ pub fn simulate<T: Transcriber>(stt: T, embedder: Option<Arc<Embedder>>, mic: &[
                 if std::env::var_os("FLO_SIM_DEBUG").is_some() {
                     eprintln!("JOB {} t0 {:.2} secs {:.2}", if job.chunk.mic { "mic " } else { "call" }, job.chunk.t0, job.chunk.secs());
                 }
+                let now = end as f64 / RATE;
+                let spoken_until = job.chunk.t0 + job.chunk.secs();
+                let t0 = std::time::Instant::now();
                 let ch = p.handle(job);
+                free_at = free_at.max(now) + t0.elapsed().as_secs_f64();
+                p.stats.note_lag(free_at - spoken_until);
                 apply(ch, &mut transcript);
             }
         }
         i = end;
     }
+    let ended = total as f64 / RATE;
     for job in cap.flush() {
+        let spoken_until = job.chunk.t0 + job.chunk.secs();
+        let t0 = std::time::Instant::now();
         let ch = p.handle(job);
+        free_at = free_at.max(ended) + t0.elapsed().as_secs_f64();
+        p.stats.note_lag(free_at - spoken_until);
         apply(ch, &mut transcript);
     }
     // post-call speaker pass (as meeting::speaker_pass)
@@ -137,7 +166,10 @@ pub fn simulate<T: Transcriber>(stt: T, embedder: Option<Arc<Embedder>>, mic: &[
     if let Some((labels, _)) = meetpipe::recluster(&p.call_segs, &[]) {
         apply_call_labels(&mut transcript, &labels);
     }
-    SimOut { transcript, stats: p.stats.clone(), wall_secs: t.elapsed().as_secs_f64(), audio_secs: total as f64 / RATE, removed }
+    let ends: Vec<(f64, f64)> = p.turns.iter().map(|t| (t.t0, t.t1)).collect();
+    let paragraphs = crate::meeting_polish::paragraphs(&transcript, &ends).len();
+    let clip_secs = p.stats.audio_secs / p.stats.stt_calls.max(1) as f64;
+    SimOut { transcript, stats: p.stats.clone(), wall_secs: t.elapsed().as_secs_f64(), audio_secs: ended, removed, paragraphs, drain_secs: (free_at - ended).max(0.0), clip_secs }
 }
 
 fn read_wav(path: &str) -> anyhow::Result<Vec<f32>> {
@@ -224,6 +256,9 @@ pub struct Mix {
     pub noise: f32,
     /// mic-only meeting (no call track)
     pub mic_only: bool,
+    /// your voice at this speech level on the mic (dBFS RMS while talking); None = as recorded.
+    /// Real meetings: a laptop mic at arm's length sits around -35 dBFS.
+    pub you_dbfs: Option<f32>,
 }
 
 /// Where a line ended up in the mix.
@@ -301,6 +336,15 @@ pub fn mix(clips: &mut Clips, lines: &[Line], m: &Mix, lead_in: f64, tail: f64) 
     let n = ((t + tail) * RATE) as usize;
     you_clean.resize(n, 0.0);
     call_clean.resize(n, 0.0);
+    if let Some(target) = m.you_dbfs {
+        // level of the voiced 20 ms frames
+        let v: Vec<f32> = you_clean.chunks(320).map(audio::rms).filter(|r| *r > 0.005).collect();
+        if !v.is_empty() {
+            let level = (v.iter().map(|r| r * r).sum::<f32>() / v.len() as f32).sqrt();
+            let g = db(target) / level.max(1e-6);
+            you_clean.iter_mut().for_each(|x| *x *= g);
+        }
+    }
     let mut mic = you_clean.clone();
     if let Some((g, d)) = m.echo {
         add_room(&mut mic, &call_clean, db(g), d);
@@ -337,6 +381,12 @@ pub struct Eval {
     pub label_purity: f64,
     /// distinct other voices that got distinct labels
     pub voices_separated: bool,
+    /// speaker attribution: share of the other side's lines whose label belongs to their voice
+    /// (a label shared by two voices counts for the voice with more lines under it)
+    pub speaker_accuracy: f64,
+    /// labels used for the other side, and how many voices spoke
+    pub speaker_labels: usize,
+    pub speaker_voices: usize,
     /// extra copies of a line (echo duplicates)
     pub duplicates: usize,
     /// transcript lines matching no spoken line
@@ -360,6 +410,27 @@ fn coverage(expected: &str, got: &str) -> f64 {
 /// How much of a line's words a segment holds. Hindi lines are compared in Roman letters with
 /// Hinglish spellings folded together (a Devanagari segment is transliterated first, so a line
 /// written in the other script still counts as found; `score_languages` judges the script).
+/// The segment a line was said in when no segment starts during the line: the last one on its
+/// side that started before it (within a clip's maximum length). Longer turns put two sentences
+/// of one speaker in one segment; the second sentence is in there, not missing.
+fn containing(transcript: &[MeetingSegment], p: &Placed) -> Option<usize> {
+    transcript.iter().enumerate().filter(|(_, s)| s.t < p.start - 1.0 && s.t > p.start - 26.0).map(|(j, _)| j).next_back()
+}
+
+/// Errors of `reference` against the best-matching stretch of `hyp` (the words before and after
+/// that stretch are another sentence in the same segment, not insertions).
+fn sub_edit_distance(reference: &[String], hyp: &[String]) -> usize {
+    let mut prev = vec![0usize; hyp.len() + 1];
+    for (i, x) in reference.iter().enumerate() {
+        let mut cur = vec![i + 1; hyp.len() + 1];
+        for (j, y) in hyp.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev.into_iter().min().unwrap_or(reference.len())
+}
+
 fn line_coverage(line: &Line, got: &str) -> f64 {
     if !line.hindi {
         return coverage(line.text, got);
@@ -403,12 +474,17 @@ pub fn score_languages(placed: &[Placed], transcript: &[MeetingSegment]) -> Lang
     let mut ev = LangEval::default();
     let (mut hw, mut hc, mut hwr, mut hcr, mut ew) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for p in placed {
-        let shown = transcript
-            .iter()
-            .filter(|s| (s.speaker.as_deref() == Some(YOU)) == p.line.you && s.t >= p.start - 1.0 && s.t <= p.end - 0.3)
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let side: Vec<&MeetingSegment> = transcript.iter().filter(|s| (s.speaker.as_deref() == Some(YOU)) == p.line.you).collect();
+        let mut shown = side.iter().filter(|s| s.t >= p.start - 1.0 && s.t <= p.end - 0.3).map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        // the line may share a segment with the sentence before it (nothing starts during it), or
+        // with the one after it: then it is scored against its own stretch of that segment
+        let mut shared = placed.iter().any(|q| q.line.you == p.line.you && q.start > p.start && q.start - p.end < 1.6);
+        if shown.trim().is_empty() {
+            if let Some(s) = side.iter().filter(|s| s.t < p.start - 1.0 && s.t > p.start - 26.0).next_back() {
+                shown = s.text.clone();
+                shared = true;
+            }
+        }
         if p.line.hindi {
             ev.hindi_lines += 1;
             let r = p.line.expected();
@@ -421,16 +497,27 @@ pub fn score_languages(placed: &[Placed], transcript: &[MeetingSegment]) -> Lang
             } else {
                 ev.translated += 1;
             }
-            hw += hinglish::wer(r, &shown).min(1.0);
-            hc += hinglish::cer(r, &shown).min(1.0);
             let roman = hinglish::to_roman(&shown);
-            hwr += hinglish::wer(r, &roman).min(1.0);
-            hcr += hinglish::cer(r, &roman).min(1.0);
+            if shared {
+                let rw = hinglish::norm_words(r);
+                let sub = |h: &str| (sub_edit_distance(&rw, &hinglish::norm_words(h)) as f64 / rw.len().max(1) as f64).min(1.0);
+                hw += sub(&shown);
+                hwr += sub(&roman);
+                // character rates aren't defined for a stretch: use the word rates
+                hc += sub(&shown);
+                hcr += sub(&roman);
+            } else {
+                hw += hinglish::wer(r, &shown).min(1.0);
+                hc += hinglish::cer(r, &shown).min(1.0);
+                hwr += hinglish::wer(r, &roman).min(1.0);
+                hcr += hinglish::cer(r, &roman).min(1.0);
+            }
             ev.hindi_out.push((r.to_string(), shown));
         } else {
             ev.english_lines += 1;
             let (e, g) = (meetpipe::norm_words(p.line.text), meetpipe::norm_words(&shown));
-            ew += if e.is_empty() { 0.0 } else { (hinglish::edit_distance(&e, &g) as f64 / e.len() as f64).min(1.0) };
+            let d = if shared { sub_edit_distance(&e, &g) } else { hinglish::edit_distance(&e, &g) };
+            ew += if e.is_empty() { 0.0 } else { (d as f64 / e.len() as f64).min(1.0) };
         }
     }
     let n = ev.hindi_lines.max(1) as f64;
@@ -463,6 +550,11 @@ pub fn evaluate(placed: &[Placed], transcript: &[MeetingSegment]) -> Eval {
             used[j] = true;
             matched[i] = Some(j);
             ts.push((transcript[j].t - p.start).abs());
+            words_got += c * meetpipe::norm_words(p.line.text).len() as f64;
+        } else if let Some((j, c)) = containing(transcript, p).map(|j| (j, line_coverage(&p.line, &transcript[j].text))).filter(|(_, c)| *c >= 0.5) {
+            // said inside a longer segment that began with the sentence before (no timestamp of
+            // its own to check)
+            matched[i] = Some(j);
             words_got += c * meetpipe::norm_words(p.line.text).len() as f64;
         }
         words_total += meetpipe::norm_words(p.line.text).len() as f64;
@@ -508,11 +600,25 @@ pub fn evaluate(placed: &[Placed], transcript: &[MeetingSegment]) -> Eval {
         all += ls.len();
     }
     ev.label_purity = if all == 0 { 1.0 } else { pure as f64 / all as f64 };
+    // from the label's side: under each label, the lines of its main voice are right
+    let mut by_label: std::collections::BTreeMap<&str, std::collections::BTreeMap<&str, usize>> = Default::default();
+    for (voice, ls) in &labels {
+        for l in ls {
+            *by_label.entry(l.as_str()).or_default().entry(*voice).or_default() += 1;
+        }
+    }
+    let right: usize = by_label.values().map(|v| v.values().copied().max().unwrap_or(0)).sum();
+    ev.speaker_accuracy = if all == 0 { 1.0 } else { right as f64 / all as f64 };
+    ev.speaker_labels = by_label.len();
+    ev.speaker_voices = labels.len();
     let mut uniq = majors.clone();
     uniq.sort();
     uniq.dedup();
     ev.voices_separated = uniq.len() == majors.len();
     // duplicates: an unused segment that repeats a spoken line at the same time
+    for j in matched.iter().flatten() {
+        used[*j] = true;
+    }
     for (j, s) in transcript.iter().enumerate() {
         if used[j] {
             continue;
@@ -526,7 +632,7 @@ pub fn evaluate(placed: &[Placed], transcript: &[MeetingSegment]) -> Eval {
     }
     // ordering: matched segments appear in the transcript in the order the lines started
     let seq: Vec<usize> = matched.iter().flatten().copied().collect();
-    ev.order_inversions = seq.windows(2).filter(|w| w[1] < w[0]).count();
+    ev.order_inversions = seq.windows(2).filter(|w| w[1] < w[0]).count(); // equal = one segment
     if !ts.is_empty() {
         ev.ts_err_mean = ts.iter().sum::<f64>() / ts.len() as f64;
         ev.ts_err_max = ts.iter().copied().fold(0.0, f64::max);
@@ -585,6 +691,66 @@ mod harness {
         "Yaar, client ka feedback abhi tak nahi aaya, kya karein?",
         "Theek hai, Monday ko meeting rakhte hain aur sab final kar lete hain.",
     ];
+
+    /// a third and fourth voice on the call
+    const C: [&str; 3] = [
+        "From the engineering side, the build is ready for testing.",
+        "We found two bugs in the payment flow yesterday.",
+        "I can fix both of them before Thursday evening.",
+    ];
+    /// Hinglish on the call, read in Roman letters by an Indian English voice
+    const RC: [&str; 3] = [
+        "Haan, lekin client ko pehle demo dikhana padega.",
+        "Theek hai, main kal subah sabko update bhej dunga.",
+        "Nahi, budget abhi final nahi hua hai, thoda time lagega.",
+    ];
+
+    /// Four people on the call and you, English and Hinglish in turn (how the user's meetings go).
+    fn mixed_four_speakers() -> Vec<Line> {
+        let them_hinglish = |t: &'static str, gap: f64| Line { you: false, voice: "Aman", text: t, gap, hindi: true, reference: "" };
+        vec![
+            you(Y[0], 0.0),
+            them("Samantha", A[0], 0.8),
+            them_hinglish(RC[0], 0.9),
+            you_hinglish(R[0], 0.9),
+            them("Daniel", B[0], 0.8),
+            them("Karen", C[0], 0.9),
+            them_hinglish(RC[1], 1.0),
+            you(Y[1], 0.8),
+            them("Karen", C[1], 0.9),
+            them("Samantha", A[1], 1.1),
+            you_hinglish(R[1], 0.9),
+            them_hinglish(RC[2], 0.9),
+            them("Daniel", B[1], 1.0),
+            them("Karen", C[2], 0.9),
+            you(Y[5], 0.8),
+        ]
+    }
+
+    /// People think aloud: a short opener, a breath, then the sentence; and long turns of several
+    /// sentences with only a breath between them (real meetings: half the clips were under 3 s,
+    /// and anything past 8 s was cut wherever the limit fell).
+    fn fragments_and_long_turns() -> Vec<Line> {
+        vec![
+            you("Okay, so.", 0.0),
+            you(Y[0], 0.85),
+            you(Y[1], 0.4),
+            you(Y[2], 0.35),
+            them("Samantha", "Right.", 0.9),
+            them("Samantha", A[0], 0.85),
+            them("Samantha", A[1], 0.4),
+            them("Samantha", A[2], 0.35),
+            them("Samantha", A[3], 0.4),
+            you("Yeah, sure.", 0.9),
+            you(Y[3], 0.85),
+            them("Daniel", B[0], 1.0),
+            them("Daniel", B[1], 0.35),
+            them("Daniel", B[2], 0.4),
+            them("Daniel", B[3], 0.35),
+            you(Y[4], 0.9),
+            you(Y[5], 0.4),
+        ]
+    }
 
     /// The reported bug: three English turns on each track first (the old pipeline then locked both
     /// tracks to English), then Hindi on both tracks.
@@ -689,7 +855,74 @@ mod harness {
             Case { name: "hindi_after_english_echo_-20dB", lines: hindi_after_english(), mix: speakers(-20.0), opts: SimOpts::default(), tail: 2.0 },
             Case { name: "hinglish_meeting", lines: hinglish_meeting(), mix: headphones.clone(), opts: SimOpts::default(), tail: 2.0 },
             Case { name: "stalled_loop_9s_drains_echo_-10dB", lines: alternating(), mix: speakers(-10.0), opts: SimOpts { drain_slices: 30, ..Default::default() }, tail: 2.0 },
+            Case { name: "mixed_4_speakers_headphones", lines: mixed_four_speakers(), mix: headphones.clone(), opts: SimOpts::default(), tail: 2.0 },
+            Case { name: "mixed_4_speakers_echo_-15dB", lines: mixed_four_speakers(), mix: speakers(-15.0), opts: SimOpts::default(), tail: 2.0 },
+            Case {
+                name: "overlaps_3_speakers_echo_-15dB",
+                lines: vec![
+                    them("Samantha", A[0], 0.0),
+                    you(Y[1], -1.2),
+                    them("Daniel", B[0], 0.7),
+                    them("Karen", C[0], -0.8), // two people on the call at once
+                    you_hinglish(R[2], 0.8),
+                    them("Samantha", A[2], -1.5),
+                    them("Karen", C[2], 0.9),
+                    you(Y[3], -1.0),
+                ],
+                mix: speakers(-15.0),
+                opts: SimOpts::default(),
+                tail: 2.0,
+            },
+            Case { name: "quiet_mic_-35dBFS_headphones", lines: mixed_four_speakers(), mix: Mix { noise: 0.0008, you_dbfs: Some(-35.0), ..Default::default() }, opts: SimOpts::default(), tail: 2.0 },
+            Case { name: "quiet_mic_-35dBFS_echo_-20dB", lines: alternating(), mix: Mix { echo: Some((-20.0, 45)), noise: 0.0008, you_dbfs: Some(-35.0), ..Default::default() }, opts: SimOpts::default(), tail: 2.0 },
+            Case { name: "fragments_and_long_turns", lines: fragments_and_long_turns(), mix: headphones.clone(), opts: SimOpts::default(), tail: 2.0 },
         ]
+    }
+
+    /// Minutes of talk shaped like the user's real meetings (their log: clips of 3.8 s on average,
+    /// half under 3 s): turns of one to four sentences with only a breath between them, one-word
+    /// openers before a turn, English and Hinglish, three people on the call, the odd long pause.
+    fn realistic_lines(target: f64, clips: &mut Clips) -> Vec<Line> {
+        const OPEN_EN: [&str; 4] = ["Okay, so.", "Right.", "Yeah, sure.", "Well."];
+        let breath = [0.35, 0.5, 0.4, 0.65, 0.3, 0.9];
+        let mut out: Vec<Line> = vec![];
+        let mut t = 0.0;
+        let mut k = 0usize;
+        while t < target {
+            let who = k % 5;
+            let between = [0.9, 1.2, 0.8, 1.5, 1.0][k % 5] + if k % 17 == 16 { 9.0 } else { 0.0 };
+            let n = [2, 1, 3, 2, 4, 1, 2][k % 7];
+            let mut turn: Vec<Line> = vec![];
+            let mk = |i: usize, gap: f64| -> Line {
+                let j = k / 5 + i;
+                match who {
+                    0 => you(Y[j % Y.len()], gap),
+                    1 => them("Samantha", A[j % A.len()], gap),
+                    2 => you_hinglish(R[j % R.len()], gap),
+                    3 => them("Daniel", B[j % B.len()], gap),
+                    _ => them_hi(HC[j % HC.len()].0, HC[j % HC.len()].1, gap),
+                }
+            };
+            // every third English turn opens with a word and a breath
+            if k % 3 == 0 && (who == 0 || who == 1 || who == 3) {
+                let o = OPEN_EN[(k / 3) % OPEN_EN.len()];
+                turn.push(match who {
+                    0 => you(o, between),
+                    1 => them("Samantha", o, between),
+                    _ => them("Daniel", o, between),
+                });
+            }
+            for i in 0..n {
+                let gap = if turn.is_empty() { between } else if i == 0 { 0.85 } else { breath[(k + i) % breath.len()] };
+                turn.push(mk(i, gap));
+            }
+            for l in turn {
+                t += l.gap + clips.get(l.voice, l.text).len() as f64 / RATE;
+                out.push(l);
+            }
+            k += 1;
+        }
+        out
     }
 
     /// ~20 minutes of alternating turns, with the odd long pause, laptop speakers at -20 dB.
@@ -699,10 +932,13 @@ mod harness {
         let mut k = 0usize;
         while t < target {
             let gap = [0.8, 1.1, 0.9, 1.6, 0.7, 2.4][k % 6] + if k % 23 == 22 { 12.0 } else { 0.0 };
-            let l = match k % 3 {
-                0 => you(Y[(k / 3) % Y.len()], gap),
-                1 => them("Samantha", A[(k / 3) % A.len()], gap),
-                _ => them("Daniel", B[(k / 3) % B.len()], gap),
+            let l = match k % 6 {
+                0 => you(Y[(k / 6) % Y.len()], gap),
+                1 => them("Samantha", A[(k / 6) % A.len()], gap),
+                2 => them("Daniel", B[(k / 6) % B.len()], gap),
+                3 => you_hinglish(R[(k / 6) % R.len()], gap),
+                4 => them("Karen", C[(k / 6) % C.len()], gap),
+                _ => them_hi(HC[(k / 6) % HC.len()].0, HC[(k / 6) % HC.len()].1, gap),
             };
             t += gap + clips.get(l.voice, l.text).len() as f64 / RATE;
             out.push(l);
@@ -711,19 +947,34 @@ mod harness {
         out
     }
 
-    fn run_case(name: &str, lines: &[Line], m: &Mix, o: &SimOpts, tail: f64, clips: &mut Clips) -> (serde_json::Value, Eval, SimOut) {
+    /// One engine for every scenario: the models load once (a load inside a scenario would count
+    /// as seconds of live lag on its first clips).
+    type Engine = (SimStt, Option<Arc<Embedder>>);
+
+    fn warm_engine(clips: &mut Clips) -> Engine {
+        let (mut stt, emb) = engine().expect("speech model");
+        // one English and one Hindi clip: the routed model and the Hinglish model are in memory
+        for (voice, text) in [("Samantha", A[0]), ("Lekha", H[1].0)] {
+            let a = clips.get(voice, text);
+            let _ = stt.transcribe(&a, "", &meetpipe::LangReq { fixed: None, hint: None, hindi: stt::HindiScript::Hinglish, preview: false });
+        }
+        (stt, emb)
+    }
+
+    fn run_case(name: &str, lines: &[Line], m: &Mix, o: &SimOpts, tail: f64, clips: &mut Clips, eng: &mut Engine) -> (serde_json::Value, Eval, SimOut) {
         let (mic, call, placed) = mix(clips, lines, m, 1.0, tail);
-        let (stt, emb) = engine().expect("speech model");
         let call = if m.mic_only { None } else { Some(call.as_slice()) };
-        let r = simulate(stt, emb, &mic, call, o);
+        let r = simulate(&mut eng.0, eng.1.clone(), &mic, call, o);
         let ev = evaluate(&placed, &r.transcript);
         let lang = score_languages(&placed, &r.transcript);
         let lines_out: Vec<String> = r.transcript.iter().take(40).map(|s| format!("[{:6.1}] {}: {}", s.t, s.speaker.clone().unwrap_or_default(), s.text)).collect();
         let ms_per_clip = r.stats.stt_ms as f64 / r.stats.stt_calls.max(1) as f64;
         let v = json!({ "name": name, "eval": ev, "lang": lang, "stats": r.stats, "removed": r.removed, "wallSecs": r.wall_secs, "audioSecs": r.audio_secs,
-            "rtf": r.wall_secs / r.audio_secs.max(1.0), "msPerClip": ms_per_clip, "transcript": lines_out });
+            "rtf": r.wall_secs / r.audio_secs.max(1.0), "msPerClip": ms_per_clip, "clipSecs": r.clip_secs, "paragraphs": r.paragraphs, "drainSecs": r.drain_secs, "transcript": lines_out });
         eprintln!("{name}: found {}/{} you_lost {} wrong_side {} dups {} extras {} purity {:.2} ts_max {:.2}s wall {:.1}s stt {:.0} ms/clip (max {}) en_wer {:.3}",
             ev.found, ev.lines, ev.you_lost, ev.wrong_side, ev.duplicates, ev.extras, ev.label_purity, ev.ts_err_max, r.wall_secs, ms_per_clip, r.stats.stt_max_ms, lang.english_wer);
+        eprintln!("   clips {} of {:.1}s on average | lag avg {:.1}s max {:.1}s | {:.1}s still queued at the end | {} lines → {} paragraphs | speakers {:.2} ({} labels / {} voices)",
+            r.stats.stt_calls, r.clip_secs, r.stats.lag_avg_secs, r.stats.lag_max_secs, r.drain_secs, r.transcript.len(), r.paragraphs, ev.speaker_accuracy, ev.speaker_labels, ev.speaker_voices);
         if lang.hindi_lines > 0 {
             eprintln!("   hindi {}: translated {} devanagari {} hinglish {} missing {} | wer {:.3} cer {:.3} | after transliteration wer {:.3} cer {:.3}",
                 lang.hindi_lines, lang.translated, lang.devanagari, lang.hinglish, lang.hindi_missing, lang.hindi_wer, lang.hindi_cer, lang.hindi_wer_roman, lang.hindi_cer_roman);
@@ -762,6 +1013,7 @@ mod harness {
     fn meeting_sim_scenarios() {
         let tmp = std::env::temp_dir().join(format!("flo-meetsim-{}", std::process::id()));
         let mut clips = Clips::new(&tmp);
+        let mut eng = warm_engine(&mut clips);
         let only = std::env::var("FLO_SIM_ONLY").ok();
         let mut rows = vec![];
         let mut failures = vec![];
@@ -769,7 +1021,7 @@ mod harness {
             if only.as_deref().is_some_and(|o| !c.name.contains(o)) {
                 continue;
             }
-            let (v, ev, r) = run_case(c.name, &c.lines, &c.mix, &c.opts, c.tail, &mut clips);
+            let (v, ev, r) = run_case(c.name, &c.lines, &c.mix, &c.opts, c.tail, &mut clips, &mut eng);
             let mut check = |ok: bool, what: &str| {
                 if !ok {
                     failures.push(format!("{}: {what}", c.name));
@@ -791,7 +1043,26 @@ mod harness {
                 check(eng >= english_call, &format!("{eng}/{english_call} English call lines in English"));
             }
             if c.lines.iter().any(|l| l.voice == "Daniel") && c.lines.iter().any(|l| l.voice == "Samantha") {
-                check(ev.voices_separated && ev.label_purity >= 0.8, &format!("speakers not separated (purity {:.2})", ev.label_purity));
+                // two voices must come apart. With three or four, two alike voices may still share
+                // a label (Samantha / Karen): reported as `speakerAccuracy`, gated at 2 of 3 lines
+                let voices = ev.speaker_voices;
+                if voices <= 2 {
+                    check(ev.voices_separated && ev.label_purity >= 0.8, &format!("speakers not separated (purity {:.2})", ev.label_purity));
+                } else {
+                    check(ev.label_purity >= 0.8 && ev.speaker_accuracy >= 0.66, &format!("speakers mixed up (purity {:.2}, attribution {:.2}, {} labels for {voices} voices)", ev.label_purity, ev.speaker_accuracy, ev.speaker_labels));
+                }
+            }
+            rows.push(v);
+            let _ = std::fs::write(report_path(), serde_json::to_string_pretty(&json!({ "scenarios": rows, "failures": failures })).unwrap_or_default());
+        }
+        if only.as_deref().is_none_or(|o| "realistic_talk".contains(o)) {
+            let mins: f64 = std::env::var("FLO_SIM_REAL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+            let lines = realistic_lines(mins * 60.0, &mut clips);
+            let (v, ev, r) = run_case("realistic_talk", &lines, &Mix { echo: Some((-20.0, 45)), noise: 0.002, ..Default::default() }, &SimOpts::default(), 3.0, &mut clips, &mut eng);
+            let ratio = ev.found as f64 / ev.lines as f64;
+            // one-word openers under 0.6 s with nothing after them may go unheard; sentences may not
+            if ratio < 0.95 || ev.you_lost as f64 > ev.you_lines as f64 * 0.05 || ev.duplicates > 2 || ev.wrong_side > 0 || r.wall_secs > r.audio_secs {
+                failures.push(format!("realistic_talk: found {:.3}, you_lost {}, dups {}, wrong side {}, wall {:.0}s for {:.0}s audio: {:?}", ratio, ev.you_lost, ev.duplicates, ev.wrong_side, r.wall_secs, r.audio_secs, ev.missing.iter().take(8).collect::<Vec<_>>()));
             }
             rows.push(v);
             let _ = std::fs::write(report_path(), serde_json::to_string_pretty(&json!({ "scenarios": rows, "failures": failures })).unwrap_or_default());
@@ -806,7 +1077,7 @@ mod harness {
                 }
             }
             let rss0 = rss_mb();
-            let (mut v, ev, r) = run_case("long_20min", &lines, &Mix { echo: Some((-20.0, 45)), noise: 0.002, ..Default::default() }, &SimOpts::default(), 3.0, &mut clips);
+            let (mut v, ev, r) = run_case("long_20min", &lines, &Mix { echo: Some((-20.0, 45)), noise: 0.002, ..Default::default() }, &SimOpts::default(), 3.0, &mut clips, &mut eng);
             let rss1 = rss_mb();
             v["rssMbBefore"] = json!(rss0);
             v["rssMbAfter"] = json!(rss1);
@@ -818,6 +1089,11 @@ mod harness {
         }
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::write(report_path(), serde_json::to_string_pretty(&json!({ "scenarios": rows, "failures": failures })).unwrap_or_default());
+        if std::env::var("FLO_SIM_SEG").is_ok_and(|v| v == "legacy") {
+            // the "before" run is a measurement, not a gate
+            eprintln!("legacy sentence policy, {} check(s) failed:\n{}", failures.len(), failures.join("\n"));
+            return;
+        }
         assert!(failures.is_empty(), "meeting sim failures:\n{}", failures.join("\n"));
     }
 }

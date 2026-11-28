@@ -1,7 +1,7 @@
 // Settings card for the voice bubble: turn it on in as few taps as Android allows, pause it, see its state.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, StyleSheet, Text, View } from 'react-native';
-import { bubble, enableStep, type BubbleState, type EnableStep } from '../lib/bubble';
+import { bubble, enableStep, STALL_GRACE_MS, type BubbleState, type EnableStep } from '../lib/bubble';
 import { GlassButton, PrimaryButton } from './Buttons';
 import { GlassCard } from './Glass';
 import { Icon, type IconName } from './Icons';
@@ -59,6 +59,12 @@ export function BubbleCard() {
     return () => sub.remove();
   }, [refresh, step]);
 
+  // "stalled" can only be told a few seconds after the app starts: look again then
+  useEffect(() => {
+    const t = setTimeout(() => setState(bubble.state()), STALL_GRACE_MS + 500);
+    return () => clearTimeout(t);
+  }, []);
+
   if (state === 'unavailable') return null;
 
   /** One button that does the next thing. */
@@ -88,10 +94,16 @@ export function BubbleCard() {
         <View style={{ flex: 1 }}>
           <Text style={type.heading}>Voice bubble</Text>
           <Text style={[type.small, { marginTop: 2 }]}>
-            {state === 'on' ? 'On. Tap a text field in any app.' : state === 'paused' ? 'Hidden. Switch it on to bring it back.' : 'Off.'}
+            {state === 'on'
+              ? 'On. Tap a text field in any app.'
+              : state === 'paused'
+                ? 'Hidden. Switch it on to bring it back.'
+                : state === 'stalled'
+                  ? 'Stopped by Android.'
+                  : 'Off.'}
           </Text>
         </View>
-        {state !== 'off' && (
+        {state !== 'off' && state !== 'stalled' && (
           <Toggle
             label="Voice bubble"
             value={state === 'on'}
@@ -105,6 +117,17 @@ export function BubbleCard() {
       <Text style={[type.body, { marginTop: 10 }]}>
         Tap a text field in any app and a small Flo bubble appears on the edge of the screen. Tap it to dictate or hold it to ask Flo (change this in Customize the bubble). Dictation works without internet.
       </Text>
+      {state === 'stalled' && (
+        <View testID="bubble-stalled" style={{ marginTop: 12 }}>
+          <Text style={[type.small, { color: colors.amber }]}>
+            Android stopped the bubble in the background and has not started it again, so it can't appear. Open Accessibility, turn Flo voice bubble off,
+            then on again.
+          </Text>
+          <PrimaryButton label="Open Accessibility" onPress={() => bubble.openSettings()} style={{ marginTop: 12 }} testID="bubble-restart" />
+          <GlassButton label="Keep Flo running (battery settings)" onPress={() => bubble.openBatterySettings()} style={{ marginTop: 10 }} testID="bubble-battery" />
+          <Text style={[type.small, { marginTop: 8 }]}>If it keeps stopping, set Flo's battery use to Unrestricted so Android leaves it alone.</Text>
+        </View>
+      )}
       {state === 'off' && (
         <>
           {guiding ? (

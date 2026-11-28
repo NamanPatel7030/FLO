@@ -20,7 +20,7 @@ class FloCleanupTest {
       val c = a.getJSONObject(i)
       val words = c.optJSONArray("words")?.let { w -> (0 until w.length()).map { w.getString(it) } } ?: emptyList()
       val lang = if (c.has("lang")) c.getString("lang") else null
-      val got = FloCleanup.clean(c.getString("in"), lang, c.optBoolean("punctuation", true), words)
+      val got = FloCleanup.clean(c.getString("in"), lang, c.optBoolean("punctuation", true), words, c.optBoolean("romanize", false))
       assertEquals("clean(${c.getString("in")})", c.getString("out"), got)
     }
   }

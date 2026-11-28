@@ -704,6 +704,17 @@ function startMockMeeting(title?: string, projectId?: string): Note {
   return liveNote;
 }
 
+let mockProgress: { noteId: string; stage: string; left: number } | null = null;
+
+/** "Ask this meeting" in the mock: the transcript lines that share the question's words, cited. */
+function mockMeetingAnswer(n: Note, question: string): string {
+  const words = question.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
+  const hits = n.transcript.filter((s) => words.some((w) => s.text.toLowerCase().includes(w))).slice(0, 3);
+  if (!hits.length) return "The transcript doesn't say.";
+  const ts = (t: number) => `[${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}]`;
+  return hits.map((s) => `- ${s.speaker ?? "Someone"} said: ${s.text} ${ts(s.t)}`).join("\n");
+}
+
 function stopMockMeeting(): Note | null {
   if (meetingTimer) clearInterval(meetingTimer);
   meetingTimer = null;
@@ -711,11 +722,22 @@ function stopMockMeeting(): Note | null {
   const n = liveNote;
   if (n) {
     n.live = false;
-    // like the app: recording stops at once, the summary + action items arrive a moment later
+    // like the app: recording stops at once, the summary + action items arrive a moment later,
+    // and the note says what is happening meanwhile
     mockEmit(EV.meeting, { noteId: n.id, elapsedSec: n.durationSec, live: false });
+    const step = (stage: string, left = 0) => {
+      mockProgress = stage === "done" ? null : { noteId: n.id, stage, left };
+      mockEmit(EV.meetingProgress, { noteId: n.id, stage, left });
+    };
+    step("transcribing", 2);
+    setTimeout(() => step("speakers"), 250);
+    setTimeout(() => step("notes"), 500);
+    // the notes arrive as they are written
+    setTimeout(() => mockEmit(EV.meetingDraft, { noteId: n.id, summary: "## TL;DR\nShort meeting, no major" }), 650);
     setTimeout(() => {
       n.summary ||= "Short meeting, no major decisions captured.";
       n.actionItems = ["You: Test Windows bottom-right positioning", "Speaker 1: Write release notes by Friday"];
+      step("done");
       mockEmit(EV.meeting, { noteId: n.id, summary: n.summary, elapsedSec: n.durationSec, live: false });
       mockEmit(EV.notes, {});
     }, 900);
@@ -764,6 +786,9 @@ function fakeDepth(query: string, mode: "deep" | "web"): AssistantResponse {
         : undefined,
   };
 }
+
+/** the id of the notch answer the mock is streaming (the finished answer reuses it) */
+let streamedId: string | null = null;
 
 function fakeAssistant(text: string): AssistantResponse {
   const q = text.toLowerCase();
@@ -1267,9 +1292,20 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
       const mode = sessionMode;
       mockEmit(EV.state, { phase: "transcribing", mode });
       setTimeout(() => mockEmit(EV.state, { phase: "thinking", mode }), 450);
+      if (mode === "assistant") {
+        // like the app: the reply's first words arrive while the rest is still being written
+        const q = "What's blocked across my projects?";
+        const id = uid("a");
+        const full = fakeAssistant(q).reply;
+        [0.3, 0.65].forEach((part, i) =>
+          setTimeout(() => mockEmit(EV.assistantDelta, { id, query: q, reply: full.slice(0, Math.max(8, Math.floor(full.length * part))), target: "notch" }), 600 + i * 150),
+        );
+        streamedId = id;
+      }
       setTimeout(() => {
         if (mode === "assistant") {
-          const r = logAssistant(fakeAssistant("What's blocked across my projects?"), "notch");
+          const r = logAssistant({ ...fakeAssistant("What's blocked across my projects?"), id: streamedId ?? uid("a") }, "notch");
+          streamedId = null;
           mockEmit(EV.assistant, r);
           mockEmit(EV.state, { phase: "idle", mode });
         } else {
@@ -1810,6 +1846,15 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
       return mockAgenda();
     case "start_event_notes":
       return startEventNotes(args.occurrence, false);
+    case "meeting_progress":
+      return mockProgress && mockProgress.noteId === args.noteId ? { ...mockProgress } : null;
+    case "meeting_ask": {
+      const n = notes.find((x) => x.id === args.noteId);
+      if (!n) throw new Error("Note not found");
+      if (!String(args.question ?? "").trim()) throw new Error("Ask a question about this meeting");
+      if (!n.transcript.length) throw new Error("This meeting has no transcript");
+      return mockMeetingAnswer(n, String(args.question));
+    }
     case "meeting_followup_draft": {
       const n = notes.find((x) => x.id === args.noteId);
       if (!n) throw new Error("Note not found");

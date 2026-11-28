@@ -33,7 +33,7 @@ import { toPlainText } from "../lib/markdown";
 import { isSignInError } from "../lib/account";
 import {
   EV,
-  type AssistantResponse,
+  type AssistantDelta, AssistantResponse,
   type ClaudeEvent,
   type ClaudeSession,
   type ConfirmEvent,
@@ -98,6 +98,11 @@ const MORPH_CLOSE = { type: "tween", duration: 0.22, ease: EASE_CLOSE } as const
 /** default for every motion element under the island (motion's default for x/y/scale is a bouncy spring) */
 const CALM = { type: "tween", duration: 0.2, ease: EASE_OUT } as const;
 /** Bottom-corner radii of the notch shape (the top corners are square + concave shoulders). */
+/** A card for an answer that is still being written (see `flo://assistant-delta`). */
+export function streamingCard(d: AssistantDelta): AssistantResponse {
+  return { id: d.id, query: d.query, reply: d.reply, actions: [], results: [], createdAt: new Date().toISOString(), mode: "quick", streaming: true };
+}
+
 const NOTCH_R = { closed: 12, row: 14, tall: 18, card: 24, panel: 28 } as const;
 /** the window shrinks only after the close animation has finished (content never jumps) */
 const COLLAPSE_MS = 300;
@@ -382,6 +387,8 @@ export default function Island() {
         setMessage(e.message);
         if (e.mode === "meeting" && e.phase === "listening" && !meetingStoppedRef.current)
           setMeeting((m) => (m.live ? m : { live: true, startedAt: Date.now() }));
+        // an answer that failed part-way leaves no half-written card behind
+        if (e.phase === "error") setCard((c) => (c?.streaming ? null : c));
         if (e.phase === "listening" && e.mode !== "meeting") {
           setCard(null);
           setResult(null);
@@ -393,6 +400,12 @@ export default function Island() {
         if (t.final && modeRef.current !== "assistant" && t.text.trim()) setResult(t.text.trim());
       }),
       on<AssistantResponse>(EV.assistant, (r) => setCard(r)),
+      // the answer as it is written: the card opens on the first words, the finished answer
+      // (same id) replaces it. A delta never overwrites a finished card.
+      on<AssistantDelta>(EV.assistantDelta, (d) => {
+        if (d.target !== "notch" || !d.reply.trim()) return;
+        setCard((c) => (c && !c.streaming && c.id === d.id ? c : streamingCard(d)));
+      }),
       on<ClaudeEvent | null>(EV.claude, (e) => {
         if (e && e.id) setClaudeQueue((q) => (q.some((x) => x.id === e.id) ? q : [...q, e]));
         if (e && e.id) notifyChime();
@@ -554,7 +567,7 @@ export default function Island() {
   }, [widgetsOpen, hover]);
 
   useEffect(() => {
-    if (!card || hover || followup) return;
+    if (!card || card.streaming || hover || followup) return;
     const t = setTimeout(() => setCard(null), 8000);
     return () => clearTimeout(t);
   }, [card, hover, followup]);
@@ -686,7 +699,8 @@ export default function Island() {
   // ── target variant ──────────────────────────────────────────────────────
   const target: IslandVariant = useMemo(() => {
     if (mode !== "meeting" && phase === "listening") return "listening";
-    if (phase === "transcribing" || phase === "thinking") return "working";
+    // the first words of the answer replace the thinking wave as soon as they arrive
+    if (phase === "transcribing" || phase === "thinking") return phase === "thinking" && card?.streaming ? "card" : "working";
     if (phase === "error") return "error";
     if (result) return "result";
     if (phase === "done" && mode !== "assistant") return "done";

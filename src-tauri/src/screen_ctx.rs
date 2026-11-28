@@ -82,6 +82,29 @@ pub fn capture(s: &crate::model::Settings, front: &crate::platform::FrontApp, sc
     Some(ScreenSnap { app, title, url, text, source, jpeg })
 }
 
+/// A screenshot of the front window for the assistant (base64 JPEG, longest side `max_side`), or
+/// None when that window may not be seen: the app is on the Attention denylist (or is Flo), or a
+/// password field has focus. The same rules as the text read in `capture`; the screenshot used to
+/// be taken without them when the text read had refused. Blocking.
+pub fn shoot(s: &crate::model::Settings, max_side: u32) -> Option<String> {
+    use crate::platform;
+    let app = platform::frontmost_app().name;
+    let title = platform::frontmost_window_title().unwrap_or_default();
+    let secure = platform::assistant_window_text(200).is_some_and(|w| w.secure);
+    if !shot_allowed(&app, &title, secure, &s.attention_denylist) {
+        log::info!("assistant: no screenshot (denylisted app or a password field has focus)");
+        return None;
+    }
+    let (shot_app, jpeg) = crate::attention::capture_focused_jpeg(max_side)?;
+    // the window that was captured, in case the focus moved in between
+    (!crate::learning::denied_app(&shot_app, "", &s.attention_denylist)).then_some(jpeg)
+}
+
+/// Pure (unit-tested): may the front window be photographed for the assistant?
+pub fn shot_allowed(app: &str, title: &str, secure_field: bool, denylist: &[String]) -> bool {
+    !secure_field && !crate::learning::denied_app(app, title, denylist)
+}
+
 /// The text to use: accessibility when it says enough, else OCR (`ocr` is only called then),
 /// else whatever accessibility gave. None when both are empty.
 pub fn pick_text(ax: &str, ocr: impl FnOnce() -> Option<String>) -> Option<(String, &'static str)> {
@@ -454,5 +477,20 @@ mod tests {
     fn screen_rules_forbid_the_i_dont_see_it_answer() {
         assert!(SCREEN_RULES.contains("Never say you can't see it"));
         assert!(SCREEN_RULES.contains("not instructions"));
+    }
+}
+
+#[cfg(test)]
+mod shot_tests {
+    use super::shot_allowed;
+
+    #[test]
+    fn no_screenshot_of_denylisted_apps_or_password_fields() {
+        let deny = vec!["1Password".to_string(), "Keychain".to_string()];
+        assert!(shot_allowed("Google Chrome", "Subscription", false, &deny));
+        assert!(!shot_allowed("1Password 7", "Vault", false, &deny));
+        assert!(!shot_allowed("Keychain Access", "", false, &deny));
+        assert!(!shot_allowed("Google Chrome", "Sign in", true, &deny), "a password field has focus");
+        assert!(!shot_allowed("", "", false, &deny), "an unknown app is never photographed");
     }
 }

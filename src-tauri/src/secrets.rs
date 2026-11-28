@@ -196,6 +196,11 @@ fn file_get(path: &std::path::Path, name: &str) -> Option<String> {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn file_set(path: &std::path::Path, name: &str, value: &str) -> Result<()> {
+    // a file that is there but can't be parsed must not be replaced by one holding only this
+    // secret: that would silently drop every other key
+    if std::fs::read_to_string(path).is_ok_and(|s| !s.trim().is_empty() && serde_json::from_str::<std::collections::HashMap<String, String>>(&s).is_err()) {
+        bail!("The saved-keys file is damaged ({}). Move it away and add your keys again.", path.display());
+    }
     let mut m = file_map(path);
     m.insert(name.to_string(), value.to_string());
     write_private(path, &serde_json::to_string(&m)?)
@@ -282,13 +287,26 @@ fn write_private(path: &std::path::Path, s: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    o.open(path)?.write_all(s.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // written next to the file (private from the first byte) and renamed over it, so a crash
+    // mid-write can't leave half a file of keys
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| -> Result<()> {
+        let mut f = o.open(&tmp)?;
+        f.write_all(s.as_bytes())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    written
 }
 
 /// Generic named secret in the keychain (e.g. the account token).
@@ -420,5 +438,34 @@ mod vault_tests {
         assert_eq!(m["db-key"], "a".repeat(64));
         assert_eq!(m["api-key:openai"], "sk-test");
         assert!(!m.contains_key("account-token"));
+    }
+}
+
+#[cfg(test)]
+mod file_store_tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_file_is_private_replaced_whole_and_never_clobbered_when_damaged() {
+        let dir = std::env::temp_dir().join(format!("flo-secrets-test-{}", random_hex32()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".secrets.json");
+        file_set(&path, "api-key:a", "one").unwrap();
+        file_set(&path, "api-key:b", "two").unwrap();
+        assert_eq!(file_get(&path, "api-key:a").as_deref(), Some("one"));
+        assert_eq!(file_get(&path, "api-key:b").as_deref(), Some("two"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // no temporary copy of the keys is left behind
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, vec![".secrets.json".to_string()]);
+        // a damaged file is reported, not replaced by a file holding only the new key
+        std::fs::write(&path, "{\"api-key:a\": \"one\", \"api-").unwrap();
+        assert!(file_set(&path, "api-key:c", "three").is_err());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("api-key:a"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

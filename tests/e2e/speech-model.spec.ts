@@ -181,6 +181,14 @@ test("Settings → Voice: specialist models (Parakeet for English, Hinglish) say
   await expect(apex.getByRole("button", { name: "Use this model" })).toBeVisible({ timeout: 10_000 });
   await page.getByRole("button", { name: /^Hinglish/ }).click();
   await expect(page.getByTestId("model-routing-note")).toHaveText("Hinglish goes to Whisper Hinglish (Oriserve Apex), made for it.");
+  // English + Hindi with the Hinglish model in use: each sentence is transcribed once, by the
+  // model for its language
+  await apex.getByRole("button", { name: "Use this model" }).click();
+  await expect(apex).toContainText("In use");
+  await page.getByRole("button", { name: /^Auto \(English \+ Hindi\)/ }).click();
+  await expect(page.getByTestId("model-routing-note")).toHaveText(
+    "Whisper Hinglish (Oriserve Apex) types your Hindi and Hinglish, Whisper Small (starter) your English. Each sentence is transcribed once.",
+  );
 });
 
 test("Settings → Voice → Meeting notes: Hindi as Hinglish by default, summary language, and the Hinglish model offer", async ({ page }) => {

@@ -22,7 +22,7 @@
 //!   (drop the call copy, keep "You"). It never drops a line when the other track was silent,
 //!   and text matches are ordered word matches, not a bag of common words.
 use crate::audio::{self, TARGET_RATE};
-use crate::livetx::{Action, Segmenter, SLICE_MS, SPEECH_RMS};
+use crate::livetx::{Action, SegCfg, Segmenter, SLICE_MS, SPEECH_RMS};
 use crate::meeting::{OTHERS, YOU};
 use crate::model::MeetingSegment;
 use crate::speakers::{self, Cluster, Embedder, Voice};
@@ -46,7 +46,7 @@ pub const PAD: usize = 25;
 pub const MAX_LAG: i32 = 15;
 /// a track whose clock is this far off the wall clock lost audio (device switch, sleep) → re-anchor
 const GAP_SECS: f64 = 1.0;
-/// envelope history (60 s): enough for any chunk (≤ 8 s) plus capture jitter
+/// envelope history (60 s): enough for any chunk (≤ 24 s) plus capture jitter
 const ENV_FRAMES: usize = 3000;
 /// audio kept from before the VAD noticed speech (0.6 s)
 const PREROLL: usize = 6 * UNIT;
@@ -270,10 +270,15 @@ const HIST_FRAMES: usize = 40;
 
 impl Chunker {
     pub fn new(mic: bool) -> Self {
+        Self::with(mic, if mic { SegCfg::meeting_mic() } else { SegCfg::meeting_call() })
+    }
+
+    /// With an explicit sentence policy (the simulator compares the old one, `SegCfg::default()`).
+    pub fn with(mic: bool, cfg: SegCfg) -> Self {
         Self {
             mic,
             clock: Clock::default(),
-            seg: Segmenter::default(),
+            seg: Segmenter::with(cfg),
             floor: Floor::default(),
             carry: vec![],
             carry_t0: 0.0,
@@ -360,7 +365,10 @@ impl Chunker {
                 });
             }
             match self.seg.push_voiced(UNIT_MS, voiced) {
-                Action::Final => out.extend(self.take_final()),
+                Action::Final => {
+                    let c = if self.seg.forced() { self.take_cut() } else { self.take_final() };
+                    out.extend(c);
+                }
                 Action::Partial => {
                     out.retain(|c| !c.partial);
                     let (t, s) = trimmed(self.pending_t0, &self.pending);
@@ -408,6 +416,31 @@ impl Chunker {
                 None
             }
         }
+    }
+
+    /// The length limit was reached while someone is still talking: cut between words, at the
+    /// quietest point of the last few seconds, not wherever the limit fell (the old 8 s cut landed
+    /// mid-word, and both halves of the word were then misheard). What comes after the cut opens
+    /// the next segment.
+    fn take_cut(&mut self) -> Option<Chunk> {
+        let n = self.pending.len();
+        let rate = TARGET_RATE;
+        let (back, radius) = (2 * rate as usize, 3 * rate as usize / 2);
+        if n < 3 * back {
+            return self.take_final();
+        }
+        // 0.5–3.5 s before the end
+        let cut = speakers::quietest_near(&self.pending, n - back, radius, rate).clamp(n - back - radius, n - UNIT);
+        let tail = self.pending.split_off(cut);
+        let cut_t = self.pending_t0 + cut as f64 / RATE;
+        let span = self.voiced_span;
+        self.voiced_span = span.map(|(a, _)| (a, cut_t));
+        let out = self.take_final();
+        self.seg.carry(tail.len() as u64 * 1000 / rate as u64);
+        self.pending = tail;
+        self.pending_t0 = cut_t;
+        self.voiced_span = span.map(|(_, b)| (cut_t, b.max(cut_t)));
+        out
     }
 
     fn take_final(&mut self) -> Option<Chunk> {
@@ -468,6 +501,11 @@ pub struct Capture {
 impl Capture {
     pub fn new(dual: bool) -> Self {
         Self { dual, ch: [Chunker::new(true), Chunker::new(false)], env: [Envelope::default(), Envelope::default()] }
+    }
+
+    /// Both tracks with one explicit sentence policy (the simulator's "before" runs).
+    pub fn with_seg(dual: bool, cfg: SegCfg) -> Self {
+        Self { dual, ch: [Chunker::with(true, cfg), Chunker::with(false, cfg)], env: [Envelope::default(), Envelope::default()] }
     }
 
     /// Audio drained from both devices at wall time `now` → jobs.
@@ -841,6 +879,13 @@ pub trait Transcriber {
     fn transcribe(&mut self, samples: &[f32], context: &str, req: &LangReq) -> anyhow::Result<stt::Heard>;
 }
 
+/// A borrowed engine (the simulator runs every scenario on one loaded model).
+impl<T: Transcriber + ?Sized> Transcriber for &mut T {
+    fn transcribe(&mut self, samples: &[f32], context: &str, req: &LangReq) -> anyhow::Result<stt::Heard> {
+        (**self).transcribe(samples, context, req)
+    }
+}
+
 /// A call-track segment kept for the post-call speaker pass.
 #[derive(Debug, Clone)]
 pub struct CallSeg {
@@ -896,6 +941,21 @@ pub struct Stats {
     /// lines of Hindi speech (written in the script of `Processor::hindi`)
     pub hindi_lines: u32,
     pub audio_secs: f64,
+    /// live lag: seconds from the end of a sentence to its line being written (mean, worst)
+    pub lag_avg_secs: f64,
+    pub lag_max_secs: f64,
+    #[serde(skip)]
+    lag_n: u32,
+}
+
+impl Stats {
+    /// One committed clip's lag (end of speech → line written).
+    pub fn note_lag(&mut self, secs: f64) {
+        let secs = secs.max(0.0);
+        self.lag_n += 1;
+        self.lag_avg_secs += (secs - self.lag_avg_secs) / self.lag_n as f64;
+        self.lag_max_secs = self.lag_max_secs.max(secs);
+    }
 }
 
 pub struct Processor<T: Transcriber> {
@@ -1703,5 +1763,66 @@ mod tests {
         assert_eq!(clusters.len(), 2);
         assert_eq!(labels[0].1, labels[2].1);
         assert_ne!(labels[0].1, labels[1].1);
+    }
+
+    fn tone(secs: f32, amp: f32) -> Vec<f32> {
+        (0..(secs * 16_000.0) as usize).map(|i| (i as f32 * 0.31).sin() * amp).collect()
+    }
+
+    /// Someone talks for 30 s without a real pause. The old pipeline cut at 8.0 s sharp, in the
+    /// middle of a word; now the turn runs to the length limit and is cut at the quietest point
+    /// near it (the 0.2 s gap between two words at 22 s), and nothing is lost or repeated.
+    #[test]
+    fn a_long_turn_is_cut_between_words_not_at_the_limit() {
+        let mut a = tone(30.0, 0.1);
+        for x in &mut a[22 * 16_000..22 * 16_000 + 3_200] {
+            *x = 0.0;
+        }
+        a.extend(vec![0.0; 2 * 16_000]);
+        let mut ch = Chunker::with(false, SegCfg::meeting_call());
+        let mut out = vec![];
+        for (i, sl) in a.chunks(SLICE).enumerate() {
+            out.extend(ch.feed(i as f64 * 0.3, sl).into_iter().filter(|c| !c.partial));
+        }
+        out.extend(ch.flush());
+        assert_eq!(out.len(), 2, "{:?}", out.iter().map(|c| (c.t0, c.secs())).collect::<Vec<_>>());
+        let (first, second) = (&out[0], &out[1]);
+        let cut = first.t0 + first.secs();
+        assert!((cut - 22.1).abs() <= 0.35, "cut at {cut:.2}s");
+        assert!((second.t0 - 22.1).abs() <= 0.35, "second starts at {:.2}s", second.t0);
+        // the two clips cover the 30 s of speech once
+        let total = first.secs() + second.secs();
+        assert!((total - 30.0).abs() <= 0.8, "{total:.2}s of 30 s");
+        // the old policy: cut every 8 s wherever that fell
+        let mut old = Chunker::with(false, SegCfg::default());
+        let mut n = 0;
+        for (i, sl) in a.chunks(SLICE).enumerate() {
+            n += old.feed(i as f64 * 0.3, sl).into_iter().filter(|c| !c.partial).count();
+        }
+        assert!(n >= 3, "{n}");
+    }
+
+    /// "Okay, so" … 0.9 s … "let's start with the pricing review": one clip for Whisper, not a
+    /// 1 s fragment and a sentence missing its start (real meetings: half the clips were < 3 s).
+    #[test]
+    fn a_short_opener_and_its_sentence_are_one_clip() {
+        let mut a = vec![0.0f32; 16_000];
+        a.extend(tone(1.2, 0.1));
+        a.extend(vec![0.0; 14_400]); // 0.9 s
+        a.extend(tone(4.0, 0.1));
+        a.extend(vec![0.0; 2 * 16_000]);
+        let run = |cfg: SegCfg| {
+            let mut ch = Chunker::with(false, cfg);
+            let mut out = vec![];
+            for (i, sl) in a.chunks(SLICE).enumerate() {
+                out.extend(ch.feed(i as f64 * 0.3, sl).into_iter().filter(|c| !c.partial));
+            }
+            out.extend(ch.flush());
+            out
+        };
+        let new = run(SegCfg::meeting_call());
+        assert_eq!(new.len(), 1, "{:?}", new.iter().map(|c| (c.t0, c.secs())).collect::<Vec<_>>());
+        assert!((new[0].t0 - 1.0).abs() <= 0.3 && new[0].secs() >= 5.8, "{} {}", new[0].t0, new[0].secs());
+        assert_eq!(run(SegCfg::default()).len(), 2);
     }
 }

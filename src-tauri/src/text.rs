@@ -756,6 +756,14 @@ pub fn needs_llm_cleanup(raw: &str) -> bool {
     words > 40
 }
 
+/// Are the local rules enough for this dictation, so it can be pasted without waiting for the
+/// AI? True when nothing needs fixing, and when what does (fillers like "um", a doubled word) is
+/// exactly what `basic_cleanup` removes. Spoken punctuation, corrections ("no wait, …") and long
+/// text still go to the AI.
+pub fn local_cleanup_suffices(raw: &str) -> bool {
+    !needs_llm_cleanup(raw) || !needs_llm_cleanup(&basic_cleanup(raw))
+}
+
 /// Should the assistant see the screen for this request? (OCR text is the biggest prompt cost.)
 /// "Draft / write / reply / wish …" — the user wants text written for the place they're in.
 /// These always get the screen (text + screenshot) so the draft answers what's actually there.
@@ -1470,5 +1478,25 @@ mod script_tests {
         assert_eq!(gujarati_to_devanagari("આજે મીટિંગ છે, Rahul."), "आजे मीटिंग छे, Rahul.");
         let g = "તમે સાંજે બજારમાંથી દૂધ અને શાકભાજી લાવશો?";
         assert_eq!(devanagari_to_gujarati(&gujarati_to_devanagari(g)), g);
+    }
+}
+
+#[cfg(test)]
+mod local_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn fillers_and_repeats_are_fixed_locally_without_the_ai() {
+        // nothing to fix
+        assert!(local_cleanup_suffices("Send the deck to Rahul by five."));
+        // only what the local rules remove
+        assert!(local_cleanup_suffices("So um the meeting is at five tomorrow."));
+        assert!(local_cleanup_suffices("I think the the build is ready for review."));
+        assert_eq!(basic_cleanup("So um the the meeting is at five."), "So the meeting is at five.");
+        // corrections, spoken punctuation and long text still go to the AI
+        assert!(!local_cleanup_suffices("Send it Monday, no wait, Tuesday morning please."));
+        assert!(!local_cleanup_suffices("Dear team comma the build is ready full stop"));
+        let long: String = (0..45).map(|i| format!("word{i} ")).collect();
+        assert!(!local_cleanup_suffices(&long));
     }
 }

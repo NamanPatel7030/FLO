@@ -52,7 +52,7 @@ export function VoiceScreen({ initialMode = 'ask', autoStart, onClose }: { initi
   const { prefs } = usePrefs();
   const off = useOffline();
   const { settings: bubbleSettings } = useBubbleSettings();
-  const lang = speechLang(bubbleSettings.language).tag;
+  const { tag: lang, romanize } = speechLang(bubbleSettings.language);
   const voice = useVoice(flo.mock, {
     lang,
     offline: !off.online,
@@ -60,7 +60,7 @@ export function VoiceScreen({ initialMode = 'ask', autoStart, onClose }: { initi
     punctuation: bubbleSettings.punctuation,
     words: bubbleSettings.words,
     // the same cleanup as the bubble (and the desktop's free pass)
-    clean: bubbleSettings.cleanup ? (t) => cleanDictation(t, { lang, punctuation: bubbleSettings.punctuation, words: bubbleSettings.words }) : undefined,
+    clean: bubbleSettings.cleanup ? (t) => cleanDictation(t, { lang, punctuation: bubbleSettings.punctuation, words: bubbleSettings.words, romanize }) : undefined,
   });
   const [mode, setMode] = useState<AskMode>(initialMode);
   const [phase, setPhase] = useState<'idle' | 'sending' | 'waiting' | 'answered' | 'failed' | 'saved'>('idle');

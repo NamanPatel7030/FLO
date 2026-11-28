@@ -19,11 +19,10 @@ import org.json.JSONObject
  * Speech to text without the internet. Flo uses Android's own recognizers (no model shipped in the
  * app, nothing extra to download from Flo):
  *
- * - Android 12+ with an on-device recognizer (Google's, from "Speech Services by Google"): when the
- *   phone is offline, or the user chose "Always on-device", Flo uses createOnDeviceSpeechRecognizer.
- *   Audio never leaves the phone.
- * - Otherwise the default recognizer, with EXTRA_PREFER_OFFLINE when offline (it then uses its
- *   downloaded "offline speech" packs if it has them).
+ * - Which recognizer is used, and in what order they are tried, is FloEars' job (the Google app's
+ *   online recognizer first while online; the on-device one when offline or "Always on-device").
+ * - EXTRA_PREFER_OFFLINE when offline, so a default recognizer uses its downloaded "offline speech"
+ *   packs if it has them.
  * - Android 13+ also tells us which language packs are installed, downloading or downloadable
  *   (checkRecognitionSupport) and can start a pack download (triggerModelDownload). The app's
  *   Offline speech screen shows this and links to the system screen for the rest.
@@ -33,19 +32,7 @@ import org.json.JSONObject
 internal object FloSpeech {
   private val main = Handler(Looper.getMainLooper())
 
-  fun onDeviceAvailable(c: Context): Boolean =
-    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(c) }.getOrDefault(false)
-
-  class Choice(val recognizer: SpeechRecognizer, val onDevice: Boolean)
-
-  /** On-device when [offline] or the user wants it (and the phone has one), else the default recognizer. */
-  fun create(c: Context, cfg: BubbleConfig, offline: Boolean): Choice? {
-    if ((offline || cfg.engine == "device") && onDeviceAvailable(c) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(c) }.getOrNull()?.let { return Choice(it, true) }
-    }
-    if (!SpeechRecognizer.isRecognitionAvailable(c)) return null
-    return runCatching { SpeechRecognizer.createSpeechRecognizer(c) }.getOrNull()?.let { Choice(it, false) }
-  }
+  fun onDeviceAvailable(c: Context): Boolean = FloEars.onDeviceAvailable(c)
 
   /**
    * [continuous]: you decide when you're done (holding, or "tap again to stop"), so allow long pauses;
@@ -77,8 +64,10 @@ internal object FloSpeech {
       if (tag != null) {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, tag)
-      } else if (Build.VERSION.SDK_INT >= 34 && cfg.langDetect.isNotEmpty()) {
-        // Android 14+: let the recognizer switch between the languages you speak (en / hi / gu)
+      }
+      if (Build.VERSION.SDK_INT >= 34 && cfg.langDetect.size > 1) {
+        // Android 14+: let the recognizer switch between the languages you speak (en / hi / gu).
+        // Recognizers that can't simply ignore these and stay on [tag] (or the phone's language).
         val langs = ArrayList(cfg.langDetect)
         putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
         putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs)

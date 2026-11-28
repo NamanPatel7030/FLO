@@ -12,11 +12,14 @@
 //! lang (auto | en | hi | hi-en | fixed = each clip in its own language), auto (languages Auto
 //! picks from, `|`-separated), prompt (1 = the dictionary words below as the speech model's
 //! prompt), norm (0 = no input gain normalization), beam (beam size; 0/1 = greedy), hindi
-//! (hinglish | devanagari | english: `dictation_hindi`, how Hindi speech is typed).
+//! (hinglish | devanagari | english: `dictation_hindi`, how Hindi speech is typed), plan (classic =
+//! the pipeline before the one-decode English + Hindi path, for before/after numbers), vad (0 =
+//! without the voice-activity model that drops recordings with no voice in them).
 //! FLO_DICT_SCENARIOS=clean,quiet,… limits the scenarios; FLO_DICT_ONLY=prefix limits the clips;
 //! FLO_DICT_OUT=report.json writes every row; FLO_DICT_DEBUG=1 prints the sentences decoded while
 //! talking and the language detector's scores; FLO_DICT_DIRECT=1 decodes each recording in one
-//! piece (no streaming), to tell decoder errors from segmentation ones.
+//! piece (no streaming), to tell decoder errors from segmentation ones; FLO_DICT_ORDER=alternate
+//! runs English and Hindi clips in turn (every clip follows one in the other language).
 //!
 //! Scenarios: clean (key pressed 0.25 s early, released 0.4 s late), quiet (-30 dB), silence (1.5 s
 //! before, 2 s after), onset (the first 200 ms of speech lost to a late start), noisy (room noise
@@ -25,7 +28,9 @@
 //!
 //! Hindi / Hinglish clips are also scored against their Roman-letter reference ("roman" in the
 //! manifest, `hinglish::wer` / `cer` with spelling folds) and counted as "translated" when typed
-//! as English; the summary has the translation rate, Hinglish WER/CER, English WER and latency.
+//! as English; the summary has the translation rate, Hinglish WER/CER, English WER, latency and
+//! the number of decodes per clip. Each config also gets recordings without any speech (room
+//! noise, a fan, typing, a hum): whatever is typed for those is a hallucination.
 use super::*;
 use crate::livetx::Segmenter;
 use crate::stt::bench::{formatted_wer, read_wav, wer};
@@ -46,10 +51,12 @@ struct Config {
     norm: bool,
     beam: u32,
     hindi: stt::HindiScript,
+    classic: bool,
+    vad: bool,
 }
 
 fn parse_config(spec: &str, models: &std::path::Path) -> Config {
-    let mut c = Config { name: spec.to_string(), model: PathBuf::new(), lang: "auto".into(), auto: vec!["en".into(), "hi".into(), "gu".into()], prompt: false, norm: true, beam: 0, hindi: stt::HindiScript::Hinglish };
+    let mut c = Config { name: spec.to_string(), model: PathBuf::new(), lang: "auto".into(), auto: vec!["en".into(), "hi".into(), "gu".into()], prompt: false, norm: true, beam: 0, hindi: stt::HindiScript::Hinglish, classic: false, vad: true };
     let mut model = "small-q5_1".to_string();
     for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -61,6 +68,8 @@ fn parse_config(spec: &str, models: &std::path::Path) -> Config {
             "norm" => c.norm = v != "0",
             "beam" => c.beam = v.parse().unwrap_or(0),
             "hindi" => c.hindi = stt::HindiScript::from_setting(v),
+            "plan" => c.classic = v == "classic",
+            "vad" => c.vad = v != "0",
             _ => panic!("unknown config key {k}"),
         }
     }
@@ -139,6 +148,35 @@ fn scenario(name: &str, clip: &[f32]) -> Vec<f32> {
         }
         _ => panic!("unknown scenario {name}"),
     }
+}
+
+/// Recordings with sound but no speech, as a held key in a quiet or noisy room delivers them.
+fn no_speech() -> Vec<(&'static str, Vec<f32>)> {
+    const SR: usize = 16_000;
+    let floor = |secs: f32| room_noise((secs * SR as f32) as usize, db(-65.0), 5);
+    // short broadband bursts: typing next to the microphone
+    let mut typing = floor(4.0);
+    for k in 0..14 {
+        let at = SR / 4 + k * (SR / 4);
+        for (i, v) in room_noise(SR / 100, db(-22.0), 31 + k as u32).into_iter().enumerate() {
+            typing[at + i] += v * (1.0 - i as f32 / (SR / 100) as f32);
+        }
+    }
+    // a breath / a bump: half a second of louder noise in the middle
+    let mut bump = floor(3.0);
+    for (i, v) in room_noise(SR / 2, db(-30.0), 41).into_iter().enumerate() {
+        bump[SR + i] += v;
+    }
+    let hum: Vec<f32> = (0..SR * 3).map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 120.0 / SR as f32).sin() * db(-38.0)).collect();
+    vec![
+        ("room", floor(3.0)),
+        ("fan45", mix(&floor(4.0), &room_noise(SR * 4, db(-45.0), 17))),
+        ("fan35", mix(&floor(4.0), &room_noise(SR * 4, db(-35.0), 19))),
+        ("fan25", mix(&floor(4.0), &room_noise(SR * 4, db(-25.0), 29))),
+        ("typing", typing),
+        ("bump", bump),
+        ("hum", mix(&floor(3.0), &hum)),
+    ]
 }
 
 /// What a dictation produces from `mic`: the same steps as `session::finish`. Returns the text,
@@ -247,7 +285,13 @@ fn dictation_bench() {
         std::env::var("FLO_DICT_SCENARIOS").unwrap_or_else(|_| "clean,quiet,silence,onset,noisy".into()).split(',').map(String::from).collect();
     let only = std::env::var("FLO_DICT_ONLY").unwrap_or_default();
     let clips: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
-    let clips: Vec<&Value> = clips.iter().filter(|c| only.is_empty() || c["name"].as_str().unwrap().starts_with(&only)).collect();
+    let mut clips: Vec<&Value> = clips.iter().filter(|c| only.is_empty() || c["name"].as_str().unwrap().starts_with(&only)).collect();
+    // FLO_DICT_ORDER=alternate: English and Hindi clips in turn, so every clip follows one in the
+    // other language (the worst case for anything that starts from the previous clip's language)
+    if std::env::var("FLO_DICT_ORDER").as_deref() == Ok("alternate") {
+        let (en, other): (Vec<&Value>, Vec<&Value>) = clips.iter().partition(|c| c["lang"] == "en");
+        clips = (0..en.len().max(other.len())).flat_map(|i| [en.get(i).copied(), other.get(i).copied()]).flatten().collect();
+    }
     let mut rows = vec![];
     let mut summaries = vec![];
     for c in &configs {
@@ -255,6 +299,12 @@ fn dictation_bench() {
         let w = LocalWhisper::default();
         *w.auto_langs.lock() = stt::allowed_languages(&c.auto);
         w.set_bench_knobs(c.norm, c.beam);
+        w.classic.store(c.classic, std::sync::atomic::Ordering::Relaxed);
+        w.no_vad.store(!c.vad, std::sync::atomic::Ordering::Relaxed);
+        // both models of the English + Hindi path loaded before the first clip, as key-down does
+        for m in stt::warm_targets(&c.model, &c.lang.replace("fixed", "auto"), &stt::allowed_languages(&c.auto), stt::dictation_script(&c.lang, c.hindi), None, stt::models_kept()) {
+            w.warm(&m);
+        }
         w.warm(&c.model);
         let _ = w.transcribe(&c.model, &vec![0.0; 16_000], "en", ""); // Metal kernels compile on the first decode
         let mut cfg_rows: Vec<Value> = vec![];
@@ -267,7 +317,9 @@ fn dictation_bench() {
             let lang = if c.lang == "fixed" { clang.to_string() } else { c.lang.clone() };
             for sc in &scenarios {
                 let mic = scenario(sc, &audio_clip);
+                let before = w.decodes.load(std::sync::atomic::Ordering::Relaxed);
                 let (text, tail_ms, total_ms) = run_pipeline(&w, c, &mic, &lang);
+                let decodes = w.decodes.load(std::sync::atomic::Ordering::Relaxed) - before;
                 let e = score(expect, alt, &text);
                 // formatting (case + punctuation) as pasted, English only (Indic scripts have none)
                 let fmt = if clang == "en" { formatted_wer(expect, &text).min(alt.map(|a| formatted_wer(a, &text)).unwrap_or(f32::MAX)) } else { 0.0 };
@@ -288,7 +340,7 @@ fn dictation_bench() {
                     "translated": translated, "devanagari": crate::hinglish::has_devanagari(&text), "hwer": hwer, "hcer": hcer, "roman": roman.is_some(),
                     "config": c.name, "clip": name, "lang": clang, "kind": clip["kind"], "scenario": sc,
                     "secs": (audio_clip.len() as f32 / 1600.0).round() / 10.0, "wer": e, "fmt_wer": fmt, "tail_ms": tail_ms, "total_ms": total_ms,
-                    "detected": w.detected_lang(), "empty": text.trim().is_empty(), "text": text,
+                    "detected": w.detected_lang(), "empty": text.trim().is_empty(), "text": text, "decodes": decodes,
                 });
                 cfg_rows.push(row);
             }
@@ -336,6 +388,25 @@ fn dictation_bench() {
             sum.insert(format!("{k}_tail_ms_p95"), json!(pct(tail, 95)));
         }
         sum.insert("empty".into(), json!(cfg_rows.iter().filter(|r| r["empty"].as_bool().unwrap()).count()));
+        // decodes per recording (sentences decoded while talking + the tail), and the wait at
+        // release for recordings up to 10 s
+        let dec: Vec<u64> = cfg_rows.iter().map(|r| r["decodes"].as_u64().unwrap()).collect();
+        sum.insert("decodes_mean".into(), json!(((dec.iter().sum::<u64>() as f64 / dec.len().max(1) as f64) * 100.0).round() / 100.0));
+        sum.insert("decodes_max".into(), json!(dec.iter().max().copied().unwrap_or(0)));
+        let short: Vec<u128> = cfg_rows.iter().filter(|r| r["secs"].as_f64().unwrap() <= 10.0).map(|r| r["tail_ms"].as_u64().unwrap() as u128).collect();
+        sum.insert("tail_ms_p50_all".into(), json!(pct(short.clone(), 50)));
+        sum.insert("tail_ms_p95_all".into(), json!(pct(short, 95)));
+        // recordings without speech: anything typed is a hallucination
+        let mut invented = vec![];
+        for (name, mic) in no_speech() {
+            let (text, _, _) = run_pipeline(&w, c, &mic, &c.lang.replace("fixed", "auto"));
+            println!("[{}] {name:10} no speech | {text}", c.name);
+            if !text.trim().is_empty() {
+                invented.push(json!({ "clip": name, "text": text }));
+            }
+        }
+        sum.insert("hallucinated".into(), json!(format!("{}/{}", invented.len(), no_speech().len())));
+        sum.insert("hallucinations".into(), json!(invented));
         let clean: Vec<&Value> = cfg_rows.iter().filter(|r| r["scenario"] == "clean").collect();
         sum.insert("tail_ms_p50".into(), json!(pct(clean.iter().map(|r| r["tail_ms"].as_u64().unwrap() as u128).collect(), 50)));
         // a ~5 s clip, decoded end to end (no streaming head start): the worst case at release
@@ -372,6 +443,54 @@ fn dictation_bench() {
     if let Ok(out) = std::env::var("FLO_DICT_OUT") {
         std::fs::write(out, serde_json::to_string_pretty(&json!({ "summaries": summaries, "rows": rows })).unwrap()).unwrap();
     }
+}
+
+/// The neural voice-activity model against the energy rule: speech found (ms) in every clip under
+/// each scenario and in the recordings without speech.
+/// FLO_VAD_MODEL=…/silero_vad.onnx FLO_DICT_MANIFEST=… cargo test --release --lib vad_probe -- --ignored --nocapture
+#[cfg(all(target_os = "macos", feature = "diarize"))]
+#[test]
+#[ignore]
+fn vad_probe() {
+    let (Ok(manifest), Ok(model)) = (std::env::var("FLO_DICT_MANIFEST"), std::env::var("FLO_VAD_MODEL")) else { return };
+    let model = PathBuf::from(model);
+    let clips: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let ms = |spans: &[(usize, usize)]| spans.iter().map(|(a, b)| b - a).sum::<usize>() / 16;
+    let thresholds = [0.3f32, 0.5];
+    let probe = |name: &str, mic: &[f32]| {
+        let (norm, gain) = audio::normalize_speech(&audio::trim_silence(mic));
+        let mut line = format!("{name:22} {:5.1}s energy {:5} ms gain {gain:4.1}x", mic.len() as f32 / 16_000.0, audio::voiced_ms(mic));
+        let mut found = vec![];
+        for t in thresholds {
+            let t0 = std::time::Instant::now();
+            let raw = ms(&crate::asr_onnx::vad::speech_spans(&model, mic, t).unwrap());
+            let us = t0.elapsed().as_micros();
+            let n = ms(&crate::asr_onnx::vad::speech_spans(&model, &norm, t).unwrap());
+            line += &format!(" | t{t} raw {raw:5} norm {n:5} ({us} us)");
+            found.push((raw, n));
+        }
+        println!("{line}");
+        found
+    };
+    println!("-- recordings without speech (anything found is a false alarm)");
+    for (name, mic) in no_speech() {
+        probe(name, &mic);
+    }
+    println!("-- speech");
+    let mut missed = vec![0usize; thresholds.len() * 2];
+    let mut n = 0;
+    for c in &clips {
+        let clip = read_wav(c["wav"].as_str().unwrap());
+        for sc in ["clean", "quiet40", "quiet45", "noisy", "onset"] {
+            let f = probe(&format!("{} {sc}", c["name"].as_str().unwrap()), &scenario(sc, &clip));
+            n += 1;
+            for (i, (raw, norm)) in f.iter().enumerate() {
+                missed[i * 2] += usize::from(*raw < 250);
+                missed[i * 2 + 1] += usize::from(*norm < 250);
+            }
+        }
+    }
+    println!("speech recordings with under 250 ms found, of {n}: {missed:?} (per threshold: raw, normalized)");
 }
 
 #[test]

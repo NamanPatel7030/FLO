@@ -606,6 +606,8 @@ export function IslandContent(p: Props) {
                   className="selectable line-clamp-4 overflow-hidden whitespace-pre-line pb-[2px] text-[13.5px] leading-[1.45] text-white/95"
                   style={long ? { WebkitMaskImage: "linear-gradient(180deg,#000 60%,transparent)", maskImage: "linear-gradient(180deg,#000 60%,transparent)" } : undefined}
                   data-testid="card-reply"
+                  data-streaming={c.streaming ? "true" : undefined}
+                  aria-live="polite"
                 >
                   {plain}
                 </p>
@@ -628,13 +630,13 @@ export function IslandContent(p: Props) {
             )}
             <div className="mt-auto flex items-center justify-end gap-1">
               {!!c.sources?.length && <span className="mr-auto text-[11px] text-white/40">{c.sources.length} sources</span>}
-              <button className={iconBtn} disabled={!!busy} onClick={() => p.onFollowup("deep")} title="Go deeper: reads your screen, detailed answer" aria-label="Go deeper">
+              <button className={iconBtn} disabled={!!busy || !!c.streaming} onClick={() => p.onFollowup("deep")} title="Go deeper: reads your screen, detailed answer" aria-label="Go deeper">
                 <span className="relative">
                   <Sparkles size={14} />
                   <span className="absolute -right-[5px] -top-[5px] text-[10px] font-bold leading-none">+</span>
                 </span>
               </button>
-              <button className={iconBtn} disabled={!!busy} onClick={() => p.onFollowup("web")} title="Search the web" aria-label="Search the web">
+              <button className={iconBtn} disabled={!!busy || !!c.streaming} onClick={() => p.onFollowup("web")} title="Search the web" aria-label="Search the web">
                 <Globe size={14} />
               </button>
               {long ? (

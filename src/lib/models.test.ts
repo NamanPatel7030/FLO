@@ -28,7 +28,23 @@ describe("per-language routing", () => {
     expect(modelHears(apex, "auto", ["en", "hi"])).toBe(false);
     const turboOnly: LocalModel = { ...m("large-v3-turbo-q5_0", 574, true), label: "Whisper Large v3 Turbo" };
     expect(routingNote([apex, turboOnly], { sttModel: "large-v3-turbo-q5_0", language: "hi-en", autoLanguages: ["en", "hi"] })).toBe("Hinglish goes to Whisper Hinglish, made for it.");
-    expect(routingNote([apex, turboOnly], { sttModel: "hinglish-apex", language: "auto", autoLanguages: ["en", "hi"] })).toBe("Whisper Hinglish types your Hinglish. Other languages go to Whisper Large v3 Turbo.");
+    // English + Hindi with the Hinglish model: one transcription per sentence, by the model for its language
+    expect(routingNote([apex, turboOnly], { sttModel: "hinglish-apex", language: "auto", autoLanguages: ["en", "hi"] })).toBe(
+      "Whisper Hinglish types your Hindi and Hinglish, Whisper Large v3 Turbo your English. Each sentence is transcribed once.",
+    );
+    expect(routingNote([apex, turboOnly], { sttModel: "large-v3-turbo-q5_0", language: "auto", autoLanguages: ["en", "hi"] })).toBe(
+      "Whisper Large v3 Turbo types your English, Whisper Hinglish your Hindi and Hinglish. Each sentence is transcribed once.",
+    );
+    expect(routingNote([apex], { sttModel: "hinglish-apex", language: "auto", autoLanguages: ["en", "hi"] })).toBe(
+      "Whisper Hinglish types everything, English included. Download Whisper Large v3 Turbo for sharper English.",
+    );
+    // Hindi typed in Devanagari, or Gujarati among the languages: the general model does the work, as before
+    expect(routingNote([apex, turboOnly], { sttModel: "hinglish-apex", language: "auto", autoLanguages: ["en", "hi"], dictationHindi: "devanagari" })).toBe(
+      "Whisper Hinglish types your Hinglish. Other languages go to Whisper Large v3 Turbo.",
+    );
+    expect(routingNote([apex, turboOnly], { sttModel: "hinglish-apex", language: "auto", autoLanguages: ["en", "hi", "gu"] })).toBe("Whisper Hinglish types your Hinglish. Other languages go to Whisper Large v3 Turbo.");
+    expect(routingNote([apex, turboOnly], { sttModel: "large-v3-turbo-q5_0", language: "auto", autoLanguages: ["en", "hi"], dictationHindi: "devanagari" })).toBeNull();
+    expect(routingNote([apex, turboOnly], { sttModel: "large-v3-turbo-q5_0", language: "en", autoLanguages: ["en", "hi"] })).toBeNull();
     expect(routingNote([apex, turboOnly], { sttModel: "hinglish-apex", language: "hi-en", autoLanguages: ["en", "hi"] })).toBeNull();
     expect(routingNote([{ ...apex, installed: false }, turboOnly], { sttModel: "large-v3-turbo-q5_0", language: "hi-en", autoLanguages: ["en", "hi"] })).toBeNull();
   });
