@@ -17,7 +17,7 @@ export const accountApi = {
   status: () => invokeRaw<AccountStatus>("account_status"),
   cached: () => invokeRaw<AccountStatus>("account_status_cached"),
   login: (email: string, password: string) => invokeRaw<AccountUser>("account_login", { email, password }),
-  googleStart: () => invokeRaw<{ state: string }>("account_google_start"),
+  googleStart: () => invokeRaw<{ state: string; challenge?: string }>("account_google_start"),
   exchange: (code: string, state?: string) => invokeRaw<AccountUser>("account_exchange", { code, state }),
   logout: () => invokeRaw<void>("account_logout"),
 };

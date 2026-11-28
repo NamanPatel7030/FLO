@@ -16,12 +16,13 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TranslateMessage, GWL_EXSTYLE, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_RESTORE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// Don't flash a console window for helper commands.
@@ -325,14 +326,30 @@ pub fn running_dev_app() -> Option<String> {
     None
 }
 
-/// Launch an app (an .exe path or a name `start` knows), optionally with a folder.
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Ask the shell to open `file` (an app name it knows, an .exe path, or a settings URI), with
+/// optional parameters. Unlike `cmd /C start`, no command interpreter reads the text: `&`, `|`,
+/// `^`, `%VAR%` and quotes in it are just characters of one file name.
+fn shell_open(file: &str, params: Option<&str>) -> bool {
+    let op = wide_z("open");
+    let f = wide_z(file);
+    let p = params.map(wide_z);
+    let params = p.as_ref().map(|p| PCWSTR(p.as_ptr())).unwrap_or(PCWSTR::null());
+    // > 32 means it started (ShellExecute's documented success test)
+    let r = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(f.as_ptr()), params, PCWSTR::null(), SW_SHOWNORMAL) };
+    r.0 as isize > 32
+}
+
+/// Launch an app (an .exe path or a name the shell knows), optionally with a folder.
 pub fn open_app_path(app: &str, path: Option<&str>) -> Result<()> {
-    let mut c = std::process::Command::new("cmd");
-    c.args(["/C", "start", "", app]).creation_flags(CREATE_NO_WINDOW);
-    if let Some(p) = path {
-        c.arg(p);
-    }
-    if !c.status()?.success() {
+    let params = match path {
+        Some(p) => Some(super::win_quote_arg(p).ok_or_else(|| anyhow!("couldn't open {app}"))?),
+        None => None,
+    };
+    if app.trim().is_empty() || !shell_open(app, params.as_deref()) {
         return Err(anyhow!("couldn't open {app}"));
     }
     Ok(())
@@ -428,8 +445,10 @@ pub fn open_bundle(_bundle: &str, path: Option<&str>) -> Result<()> {
 }
 
 pub fn open_app(name: &str) -> Result<()> {
-    let st = std::process::Command::new("cmd").args(["/C", "start", "", name]).creation_flags(CREATE_NO_WINDOW).status()?;
-    if !st.success() {
+    // The name comes from the AI model or from speech. A plain app name only (no paths, links or
+    // scripts: `safe_app_name`), handed to the shell as one file name; nothing interprets it.
+    let app = super::safe_app_name(name).ok_or_else(|| anyhow!("couldn't find an app called “{name}”"))?;
+    if !shell_open(&app, None) {
         return Err(anyhow!("couldn't find an app called “{name}”"));
     }
     Ok(())
@@ -706,7 +725,7 @@ pub fn open_permission_settings(kind: &str) {
         "ocr" => "ms-settings:regionlanguage",
         _ => "ms-settings:privacy",
     };
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", uri]).creation_flags(CREATE_NO_WINDOW).status();
+    let _ = shell_open(uri, None);
 }
 
 pub fn fix_fn_key() -> Result<String> {

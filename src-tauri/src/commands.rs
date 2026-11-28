@@ -35,6 +35,17 @@ pub(crate) fn store_settings(st: &Shared, settings: Settings) -> anyhow::Result<
     settings.presence = st.settings().presence;
     // sync changes only through the sync_* commands (sync.rs)
     settings.sync = st.settings().sync;
+    // the account server gets the session token on every call: a changed address must be a safe
+    // one (https, no user:password@), and the session made for the old server never goes to a new one
+    let old_url = st.settings().account_url;
+    let moved = settings.account_url != old_url;
+    if moved {
+        settings.account_url = crate::account::check_account_url(&settings.account_url).map_err(|why| anyhow::anyhow!(why))?;
+    }
+    let other_server = moved && !crate::account::same_server(&old_url, &settings.account_url);
+    if other_server {
+        settings.account_user = None;
+    }
     settings::save(&st.data_dir, &settings)?;
     if let Some(h) = url::Url::parse(&settings.account_url).ok().and_then(|u| u.host_str().map(String::from)) {
         st.egress.allow_account_host(&h);
@@ -55,6 +66,9 @@ pub(crate) fn store_settings(st: &Shared, settings: Settings) -> anyhow::Result<
     let approvals_changed = st.settings().claude_approvals != settings.claude_approvals;
     let (share_was, share_now) = (st.settings().share_usage, settings.share_usage);
     *st.settings.write() = settings;
+    if other_server {
+        crate::account::drop_session(st);
+    }
     crate::usage_share::on_settings_changed(st, share_was, share_now);
     if setup_done {
         tauri::async_runtime::spawn(auto_upgrade_model(st.clone()));
@@ -749,8 +763,9 @@ pub async fn account_login(st: State<'_, Shared>, email: String, password: Strin
 #[tauri::command(async)]
 pub fn account_google_start(st: State<Shared>) -> R<serde_json::Value> {
     crate::account::allow_host(st.inner());
-    let state = crate::account::google_start(st.inner()).map_err(e)?;
-    Ok(serde_json::json!({ "state": state }))
+    let (state, challenge) = crate::account::google_start(st.inner()).map_err(e)?;
+    // both travel through the browser anyway; the verifier never leaves account.rs
+    Ok(serde_json::json!({ "state": state, "challenge": challenge }))
 }
 
 #[tauri::command]

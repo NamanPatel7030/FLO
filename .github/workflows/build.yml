@@ -8,6 +8,40 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Known vulnerabilities in the dependency trees (Rust and npm). Informational: every step is
+  # continue-on-error, so it never blocks a build or a release; read its log / annotations.
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: npm audit (desktop app)
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+      - name: npm audit (website)
+        continue-on-error: true
+        working-directory: website
+        run: npm audit --audit-level=high
+
+      - name: npm audit (phone app)
+        continue-on-error: true
+        working-directory: mobile
+        run: npm audit --audit-level=high
+
+      - name: Install cargo-audit
+        continue-on-error: true
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo audit
+
   # UI end-to-end on both engines the app ships on (mock backend, Vite preview build):
   #   chromium ≈ Windows WebView2 · webkit ≈ macOS WKWebView + Linux WebKitGTK
   e2e:

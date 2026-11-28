@@ -78,7 +78,7 @@ test("never stores anything that looks like a secret setting", () => {
 });
 
 test("actions: valid kinds, targets and values", () => {
-  assert.deepEqual(ACTION_KINDS, ["todo_done", "todo_reopen", "approve", "reject", "setting", "reply", "choose"]);
+  assert.deepEqual(ACTION_KINDS, ["todo_done", "todo_reopen", "approve", "reject", "setting", "reply", "choose", "hello"]);
   assert.deepEqual(parseAction({ kind: "todo_done", target: "t1" }), { kind: "todo_done", target: "t1", value: null });
   assert.deepEqual(parseAction({ kind: "approve", target: "q-1", value: "ignored" }), { kind: "approve", target: "q-1", value: null });
   assert.deepEqual(parseAction({ kind: "setting", target: "playSounds", value: false }), { kind: "setting", target: "playSounds", value: false });
@@ -238,7 +238,8 @@ test("migration 0008 allows every action kind and bounds the value", () => {
   const sql = readFileSync(new URL("../supabase/migrations/0008_session_actions.sql", import.meta.url), "utf8");
   assert.match(sql, /drop constraint if exists mobile_actions_kind_check/);
   assert.match(sql, /add constraint mobile_actions_kind_check/);
-  for (const k of ACTION_KINDS) assert.match(sql, new RegExp(`'${k}'`), k);
+  // `hello` came later (0012_action_proof.sql, tests/action-proof-logic.test.mjs)
+  for (const k of ACTION_KINDS.filter((k) => k !== "hello")) assert.match(sql, new RegExp(`'${k}'`), k);
   assert.match(sql, /mobile_actions_value_size/);
 });
 

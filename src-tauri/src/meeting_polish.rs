@@ -341,6 +341,12 @@ impl ClipStore {
     /// keeps its live transcript).
     pub fn create(dir: &std::path::Path, name: &str) -> Option<ClipStore> {
         std::fs::create_dir_all(dir).ok()?;
+        // what was said in the meeting is for this user only: folder 0700, file 0600 (below)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         if crate::stt::free_disk_gb(dir).is_some_and(|gb| gb < MIN_FREE_GB) {
             log::info!("meeting: not keeping audio for the after-meeting pass (disk nearly full)");
             return None;
@@ -355,6 +361,8 @@ impl ClipStore {
             o.mode(0o600);
         }
         let file = o.open(&path).ok()?;
+        // a file of the same name left by an older build keeps its old mode: tighten it
+        crate::settings::restrict(&path);
         Some(ClipStore { path, file: Some(file), clips: vec![], written: 0, max_samples: (MAX_KEPT_SECS * RATE) as u64 })
     }
 
@@ -903,6 +911,30 @@ mod tests {
         assert_eq!(ClipStore::purge(&dir, Some("live")), 1);
         assert!(dir.join("live.pcm").exists() && dir.join("notes.txt").exists() && !dir.join("old.pcm").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn meeting_audio_is_readable_by_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("perms");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // a folder and a file left open by an older build are tightened as well
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("m.pcm"), b"old").unwrap();
+        std::fs::set_permissions(dir.join("m.pcm"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let st = ClipStore::create(&dir, "m").expect("store");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(st.path()), 0o600);
+        assert_eq!(std::fs::metadata(st.path()).unwrap().len(), 0, "the old contents are gone");
+        drop(st);
+        assert!(!dir.exists(), "deleted with the store, folder included");
+        // quitting (or the next start after a crash) leaves nothing behind either
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("left.pcm"), b"x").unwrap();
+        assert_eq!(ClipStore::purge(&dir, None), 1);
+        assert!(std::fs::remove_dir(&dir).is_ok(), "nothing else was in it");
     }
 
     /// A store with one clip per line (`secs` long), on the track its speaker implies.

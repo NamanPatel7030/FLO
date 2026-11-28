@@ -297,6 +297,10 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(a.iter().map(|x| x.id).collect::<Vec<_>>(), [7, 8]);
         assert_eq!(a[1].value, json!("dark"));
+        assert_eq!(a[0].proof, None);
+        // the phone's signature rides along untouched (phone_trust.rs checks it)
+        let (_, signed) = parse_take(&json!({"actions": [{"id": 9, "kind": "approve", "target": "q1", "value": null, "proof": {"v": 1, "kid": "0123456789abcdef"}}]}));
+        assert_eq!(signed[0].proof, Some(json!({"v": 1, "kid": "0123456789abcdef"})));
         // an older server without actions
         let (_, none) = parse_take(&json!({"requests": []}));
         assert!(none.is_empty());

@@ -1,6 +1,7 @@
 import "server-only";
 import postgres from "postgres";
 import { randomBytes } from "node:crypto";
+import { mayRedeem, requirePkce } from "./handoff-logic";
 
 /**
  * Server data layer: Supabase Postgres over a direct connection (`DATABASE_URL`).
@@ -73,26 +74,35 @@ export async function findUserById(id: string): Promise<User | null> {
 export const HANDOFF_TTL_MS = 5 * 60_000;
 const ms = (n: number) => n / 1000; // → seconds for make_interval
 
-/** One-time code (5 min) the website hands to the desktop app. */
-export async function createHandoff(userId: string, state: string): Promise<string> {
+/**
+ * One-time code (5 min) the website hands to the desktop app. `challenge` is the S256 challenge of the
+ * verifier that app keeps (lib/handoff-logic.ts); null only for apps released before it (0.1.11 and older).
+ */
+export async function createHandoff(userId: string, state: string, challenge: string | null = null): Promise<string> {
   const db = sql();
   const code = randomBytes(18).toString("base64url");
   await db`delete from app.handoffs where expires_at < now() - interval '1 hour'`;
   await db`
-    insert into app.handoffs (code, state, user_id, expires_at)
-    values (${code}, ${state}, ${userId}, now() + make_interval(secs => ${ms(HANDOFF_TTL_MS)}))`;
+    insert into app.handoffs (code, state, challenge, user_id, expires_at)
+    values (${code}, ${state}, ${challenge}, ${userId}, now() + make_interval(secs => ${ms(HANDOFF_TTL_MS)}))`;
   return code;
 }
 
-/** Redeem a handoff code once. `state` (when given) must match the one it was issued for. */
-export async function redeemHandoff(code: string, state?: string): Promise<User | null> {
-  const rows = await sql()<{ user_id: string; state: string }[]>`
+/**
+ * Redeem a handoff code once. The code is spent by the attempt itself (right or wrong), so nobody
+ * gets a second try at its verifier. A code issued with a challenge needs the matching verifier; a
+ * legacy code (no challenge) is redeemed only by an app that sends none. `state` (when given) must
+ * match the one it was issued for.
+ */
+export async function redeemHandoff(code: string, state?: string, verifier?: unknown): Promise<User | null> {
+  const rows = await sql()<{ user_id: string; state: string; challenge: string | null }[]>`
     update app.handoffs set used = true
      where code = ${code} and not used and expires_at > now()
-    returning user_id, state`;
+    returning user_id, state, challenge`;
   const r = rows[0];
   if (!r) return null;
-  if (state && state !== r.state) return null;
+  const verdict = mayRedeem({ state: String(r.state), challenge: r.challenge ? String(r.challenge) : null }, { state, verifier }, { requirePkce: requirePkce() });
+  if (!verdict.ok) return null;
   return findUserById(String(r.user_id));
 }
 

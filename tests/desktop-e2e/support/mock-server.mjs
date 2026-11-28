@@ -11,10 +11,12 @@ export const PASSWORD = "correct-horse-battery";
 export async function startMock({ modelFile } = {}) {
   const state = {
     connects: [], // states seen on /app/connect (the browser leg of Google sign-in)
+    challenges: new Map(), // state → PKCE challenge Flo sent with it (base64url(sha256(verifier)))
+    exchanges: [], // every POST /api/app/exchange: { code, state, verifier: bool, ok }
     opened: [], // URLs the app asked the "browser" to open
     requests: [], // every request, "METHOD /path"
     tokens: new Set(),
-    codes: new Map(), // one-time code → state it belongs to (null: any)
+    codes: new Map(), // one-time code → { state (null: any), challenge (null: issued the pre-PKCE way) }
     update: null, // { version, notes } → the update endpoint offers it
     modelDownloads: 0,
   };
@@ -35,6 +37,13 @@ export async function startMock({ modelFile } = {}) {
         }
       });
     });
+  // the browser leg: Flo opens /app/connect?state=…&challenge=… (the challenge of a verifier it keeps)
+  const noteConnect = (state_, challenge) => {
+    if (!state_) return;
+    state.connects.push(state_);
+    if (challenge) state.challenges.set(state_, challenge);
+  };
+  const challengeOf = (verifier) => crypto.createHash("sha256").update(String(verifier), "utf8").digest("base64url");
   const issueToken = () => {
     const t = "tok_" + crypto.randomBytes(12).toString("hex");
     state.tokens.add(t);
@@ -53,25 +62,32 @@ export async function startMock({ modelFile } = {}) {
       state.opened.push(target);
       try {
         const t = new URL(target);
-        if (t.pathname === "/app/connect" && t.searchParams.get("state")) state.connects.push(t.searchParams.get("state"));
+        if (t.pathname === "/app/connect") noteConnect(t.searchParams.get("state"), t.searchParams.get("challenge"));
       } catch {}
       return json(res, 200, { ok: true });
     }
 
     // ── account server ─────────────────────────────────────────────────────────────────
     if (p === "/app/connect") {
-      const s = url.searchParams.get("state");
-      if (s) state.connects.push(s);
+      noteConnect(url.searchParams.get("state"), url.searchParams.get("challenge"));
       res.writeHead(200, { "content-type": "text/html" });
       return res.end("<p>Signed in with Google (mock). You can go back to Flo.</p>");
     }
     if (p === "/api/app/exchange" && req.method === "POST") {
       const b = await readBody(req);
+      // like the website (website/lib/handoff-logic.ts): a code issued with a challenge needs the
+      // matching verifier; one issued without (apps before PKCE) is redeemed only without one; every
+      // code is spent by its first attempt
       const code = String(b.code ?? "").trim().toUpperCase();
+      const seen = { code, state: b.state ?? null, verifier: !!b.verifier, ok: false };
+      state.exchanges.push(seen);
       if (!state.codes.has(code)) return json(res, 400, { error: "That code expired. Try again." });
       const want = state.codes.get(code);
-      if (want && b.state && want !== b.state) return json(res, 400, { error: "state mismatch" });
       state.codes.delete(code);
+      if (want.state && b.state && want.state !== b.state) return json(res, 400, { error: "state mismatch" });
+      const pkceOk = want.challenge ? !!b.verifier && challengeOf(b.verifier) === want.challenge : !b.verifier;
+      if (!pkceOk) return json(res, 401, { error: "That code is invalid, used or expired. Start sign-in again from Flo." });
+      seen.ok = true;
       return json(res, 200, { token: issueToken(), user: USER });
     }
     if (p === "/api/app/login" && req.method === "POST") {
@@ -119,12 +135,22 @@ export async function startMock({ modelFile } = {}) {
   return {
     url: `http://127.0.0.1:${port}`,
     state,
-    /** a one-time code, as the website would show it after Google sign-in */
-    issueCode(forState = null) {
+    /**
+     * A one-time code, as the website would show it after Google sign-in: bound to the challenge Flo
+     * sent for that sign-in. `forState` null = a pasted code (no state check); the challenge is then
+     * the one of the latest sign-in Flo started. `opts.challenge` overrides it (e.g. someone else's
+     * sign-in), `opts.legacy` issues it the pre-PKCE way (no challenge).
+     */
+    issueCode(forState = null, opts = {}) {
       const c = "E2E-" + crypto.randomBytes(3).toString("hex").toUpperCase();
-      state.codes.set(c, forState);
+      const latest = state.connects.at(-1);
+      const challenge = opts.legacy ? null : (opts.challenge ?? state.challenges.get(forState ?? latest) ?? null);
+      state.codes.set(c, { state: forState, challenge });
       return c;
     },
+    /** tell the mock about a sign-in Flo started when the fake browser couldn't report it */
+    noteConnect,
+    challengeOf,
     close: () => new Promise((r) => server.close(r)),
   };
 }

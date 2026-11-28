@@ -10,6 +10,28 @@ Status is `active` (at the Mac) or `away` (AFK). Push notifications go to the ph
 - `POST /api/presence` (desktop or mobile) `{ status: "active" | "away" }` → `{ status, since }`
 - `GET  /api/presence` (desktop or mobile) → `{ status, since }`
 
+## Who may act on the computer (the pairing key)
+The account session is not enough to make the computer do something. "Pair your Android phone" on the
+desktop makes a random key (`kid` + 32 bytes) and adds it to the QR payload only
+(`flo-pair://<host>/<code>?scheme=https&kid=<16 hex>&k=<43 base64url>`); it never reaches this server.
+The phone signs each action with it and the server just carries the proof:
+
+- `POST /api/mobile/actions` takes an optional `proof: { v: 1, kid, ts, nonce, body, mac }` where `body`
+  is the JSON text `{"kind":…,"target":…,"value":…}` and
+  `mac = base64url(HMAC-SHA256(key, "flo-action-v1\n" + kid + "\n" + ts + "\n" + nonce + "\n" + body))`.
+  New kind `hello` (target = `kid`, signed value `{name: deviceName}`): the just-paired phone proving it
+  holds the key. Migration `0012_action_proof.sql`.
+- `GET /api/app/requests?actions=1` hands the proof to the desktop, which verifies it
+  (`src-tauri/src/phone_trust.rs`: known key, MAC, `ts` within 15 min, nonce used once) and applies the
+  action from the SIGNED body. Without a valid proof only `todo_done` / `todo_reopen` are applied;
+  `approve`, `reject`, `reply`, `choose` and `setting` fail with a "pair this phone again" message.
+- The desktop publishes its snapshot (`POST /api/app/state`) only while Away AND with a phone that has
+  said hello; otherwise it deletes it (`DELETE /api/app/state`), so `GET /api/mobile/state` is `null`
+  while the user is at the computer.
+- A phone paired by typing the 6 digits, or before this existed, has no key: notifications, Ask,
+  Dictate and ticking to-dos only, until it is paired again by scanning the QR.
+- Rollout: migration + website first, then the desktop app, then the phone app.
+
 ## Pairing a phone (QR, no password typing on the phone)
 1. Desktop `POST /api/mobile/pair/start` → `{ code: "483 920", payload: "flo-pair://<host>/<code>", expiresAt }` (6 digits, 5 min, single use). Desktop shows a QR of `payload` and the code.
 2. Phone scans (or types the code + server URL) → `POST /api/mobile/pair/claim { code, deviceName, platform: "android", pushToken? }` → `{ deviceToken, user: { name, email }, server }`.

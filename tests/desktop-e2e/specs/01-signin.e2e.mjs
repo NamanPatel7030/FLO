@@ -39,9 +39,13 @@ describe("first launch and Google sign-in", () => {
     let state = await waitFor(() => ctx().mock.state.connects.at(-1), { timeout: 10000, msg: "Flo to open the sign-in page in the browser" }).catch(() => null);
     if (!state && IS_WIN) {
       // the CI desktop may have no default browser to open; take the state from a second start
-      state = (await invoke("account_google_start")).state;
+      const started = await invoke("account_google_start");
+      state = started.state;
+      ctx().mock.noteConnect(started.state, started.challenge);
     }
     assert.ok(state, "Flo opened /app/connect with a state");
+    assert.match(ctx().mock.state.challenges.get(state) ?? "", /^[A-Za-z0-9_-]{43}$/, "and with the PKCE challenge of a verifier it keeps");
+    assert.ok(!ctx().mock.state.opened.some((u) => /verifier=/.test(u)), "the verifier never goes through the browser");
     const code = ctx().mock.issueCode(state);
     const link = `flo://auth?code=${code}&state=${state}`;
     // the website sends the browser to flo://auth… → the OS starts Flo with the link → the single

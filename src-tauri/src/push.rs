@@ -304,6 +304,8 @@ fn apply(st: &Shared, status: &str, auto: bool, sync: bool) -> Result<PresenceIn
     }
     let info = info(st);
     st.emit(PRESENCE_EVENT, &info);
+    // the snapshot for the phone exists only while Away (phone_state.rs): publish / take back now
+    crate::phone_state::poke();
     if sync {
         *LAST_LOCAL_CHANGE.lock() = Some(Instant::now());
     }
@@ -464,6 +466,18 @@ pub struct PhoneDevice {
     pub name: String,
     pub platform: String,
     pub last_seen: String,
+    /// this phone holds a key made when it was paired here, so it may approve, reply and change
+    /// settings (phone_trust.rs). Decided on this computer, never by the server.
+    #[serde(default)]
+    pub can_act: bool,
+}
+
+/// Mark the phones that hold a pairing key made here (matched by the name they signed at pairing).
+pub fn mark_trusted(mut devices: Vec<PhoneDevice>, paired_names: &[String]) -> Vec<PhoneDevice> {
+    for d in &mut devices {
+        d.can_act = paired_names.iter().any(|n| !n.is_empty() && *n == d.name);
+    }
+    devices
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,13 +492,20 @@ pub struct PushResult {
 #[tauri::command]
 pub async fn pair_phone_start(st: State<'_, Shared>) -> R<PairCode> {
     let v = ok_or_err(call(st.inner(), "POST", "/api/mobile/pair/start", Some(json!({}))).await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    serde_json::from_value(v).map_err(|_| "Unexpected reply from the Flo account server.".to_string())
+    let mut code: PairCode = serde_json::from_value(v).map_err(|_| "Unexpected reply from the Flo account server.".to_string())?;
+    // the key that lets this phone act on the computer: made here, shown only in the QR on this
+    // screen, never sent to the server (phone_trust.rs). Typing the 6 digits pairs for
+    // notifications only.
+    let (kid, key) = crate::phone_trust::begin(&st.data_dir, crate::phone_trust::now_secs()).map_err(|e| e.to_string())?;
+    code.payload = crate::phone_trust::pair_payload(&code.payload, &kid, &key);
+    Ok(code)
 }
 
 #[tauri::command]
 pub async fn list_phones(st: State<'_, Shared>) -> R<Vec<PhoneDevice>> {
     let v = ok_or_err(call(st.inner(), "GET", "/api/mobile/devices", None).await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    serde_json::from_value(v).map_err(|_| "Unexpected reply from the Flo account server.".to_string())
+    let devices: Vec<PhoneDevice> = serde_json::from_value(v).map_err(|_| "Unexpected reply from the Flo account server.".to_string())?;
+    Ok(mark_trusted(devices, &crate::phone_trust::paired_names(&st.data_dir)))
 }
 
 #[tauri::command]
@@ -492,7 +513,15 @@ pub async fn remove_phone(st: State<'_, Shared>, id: String) -> R<()> {
     if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err("Unknown device.".into());
     }
+    // which phone this is, so its pairing key is forgotten here too
+    let before: Vec<PhoneDevice> = call(st.inner(), "GET", "/api/mobile/devices", None).await.ok().and_then(|r| ok_or_err(r).ok()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     ok_or_err(call(st.inner(), "DELETE", &format!("/api/mobile/devices/{id}"), None).await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    match before.iter().find(|d| d.id == id) {
+        Some(d) if before.len() > 1 => crate::phone_trust::forget_named(&st.data_dir, &d.name),
+        // the last phone (or one we couldn't look up): nothing may act any more
+        _ => crate::phone_trust::forget_all(&st.data_dir),
+    }
+    crate::phone_state::poke();
     Ok(())
 }
 
@@ -510,6 +539,16 @@ pub async fn send_test_push(st: State<'_, Shared>) -> R<PushResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_phones_paired_here_are_marked_as_able_to_act() {
+        let d = |name: &str| PhoneDevice { id: "1".into(), name: name.into(), platform: "android".into(), last_seen: String::new(), can_act: true };
+        let out = mark_trusted(vec![d("Pixel 9"), d("Old phone"), d("")], &["Pixel 9".into(), String::new()]);
+        assert_eq!(out.iter().map(|x| x.can_act).collect::<Vec<_>>(), [true, false, false]);
+        // the server can't grant it: whatever it sends is overwritten here
+        let from_server: Vec<PhoneDevice> = serde_json::from_value(json!([{"id": "1", "name": "Evil", "platform": "android", "lastSeen": "", "canAct": true}])).unwrap();
+        assert!(!mark_trusted(from_server, &[])[0].can_act);
+    }
 
     fn todo(title: &str, status: &str, due: Option<&str>, created: &str) -> Todo {
         Todo {

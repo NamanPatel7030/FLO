@@ -48,6 +48,7 @@ mod platform;
 mod prompts;
 mod phone;
 mod phone_state;
+mod phone_trust;
 mod perm_guide;
 mod push;
 mod autocontinue;
@@ -1012,6 +1013,10 @@ pub fn run() {
             // a Hermes gateway Flo started never outlives Flo
             if let tauri::RunEvent::Exit = event {
                 hermes::shutdown();
+                // nor does a meeting's kept audio
+                if let Some(st) = app.try_state::<Shared>() {
+                    meeting::forget_audio(st.inner());
+                }
             }
             let _ = (app, &event);
         });

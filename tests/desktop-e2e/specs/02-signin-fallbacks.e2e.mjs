@@ -9,6 +9,10 @@ describe("sign-in fallbacks", () => {
     await $("[data-testid=signin]").waitForDisplayed({ timeout: 30000 });
     await clickButton("Continue with Google");
     await $("[data-testid=google-wait]").waitForDisplayed();
+    // the website shows the code for the sign-in Flo started, bound to the challenge it sent
+    // (read from Flo itself: a CI desktop may have no browser to report the page it was asked to open)
+    const pending = await waitFor(async () => (await info()).pendingSignIn, { timeout: 10000, msg: "the sign-in Flo started" });
+    ctx().mock.noteConnect(pending[0], pending[1]);
     const code = ctx().mock.issueCode(null);
     const input = await $("input[aria-label='Paste code']");
     await input.setValue(code);
@@ -53,17 +57,54 @@ describe("sign-in fallbacks", () => {
     assert.equal((await invoke("account_status")).user.email, USER.email);
   });
 
+  it("a sign-in link this Flo didn't start is refused (someone else's flo://auth link)", async () => {
+    await invoke("account_logout");
+    await waitFor(async () => !(await invoke("account_status")).signedIn, { msg: "signed out" });
+    const before = { exchanges: ctx().mock.state.exchanges.length, tokens: ctx().mock.state.tokens.size };
+    // 1. nothing started here: a perfectly valid code (issued the old way, so the server alone
+    //    would accept it) arrives in a link. Flo must not even ask the server.
+    const foreign = ctx().mock.issueCode(null, { legacy: true });
+    openUrlViaOs(`flo://auth?code=${foreign}&state=attacker-state`);
+    openUrlViaOs(`flo://auth?code=${foreign}`);
+    await sleep(5000);
+    assert.equal(ctx().mock.state.exchanges.length, before.exchanges, "no exchange was attempted");
+    assert.equal((await invoke("account_status")).signedIn, false, "still signed out");
+    // 2. a sign-in IS in progress here, and a link from another sign-in (another state, a code
+    //    bound to another verifier) arrives: refused, and this install's own sign-in still works
+    const started = await invoke("account_google_start");
+    ctx().mock.noteConnect(started.state, started.challenge);
+    const theirs = ctx().mock.issueCode("their-state", { challenge: ctx().mock.challengeOf("their-verifier-their-verifier-their-verifier-x") });
+    openUrlViaOs(`flo://auth?code=${theirs}&state=their-state`);
+    await sleep(4000);
+    assert.equal(ctx().mock.state.exchanges.length, before.exchanges, "the other attempt's link wasn't exchanged");
+    //    … not even when it is dressed up with OUR state: the server refuses the code (wrong verifier)
+    openUrlViaOs(`flo://auth?code=${theirs}&state=${started.state}`);
+    await waitFor(() => ctx().mock.state.exchanges.length > before.exchanges, { timeout: 15000, msg: "the exchange attempt" });
+    await sleep(1500);
+    assert.equal(ctx().mock.state.exchanges.at(-1).ok, false, "the server refused it");
+    assert.equal(ctx().mock.state.tokens.size, before.tokens, "no session was issued");
+    assert.equal((await invoke("account_status")).signedIn, false, "still signed out");
+    // the sign-in started here is still good
+    const ours = ctx().mock.issueCode(started.state);
+    await invoke("account_exchange", { code: ours, state: started.state });
+    assert.equal((await invoke("account_status")).signedIn, true);
+  });
+
   it("cold start: a flo://auth link that STARTS Flo (it wasn't running) still signs in", async () => {
     await invoke("account_logout");
-    // Flo isn't running when the browser comes back: quit it, then open the link through the OS
-    // URL handler (as the browser does), which starts Flo with the link as its only argument.
+    // the sign-in is started in Flo (which keeps the verifier on disk, owner-only) …
+    const started = await invoke("account_google_start");
+    ctx().mock.noteConnect(started.state, started.challenge);
+    // … then Flo isn't running when the browser comes back: quit it, then open the link through the
+    // OS URL handler (as the browser does), which starts Flo with the link as its only argument.
     // (Not through the driver: msedgedriver doesn't hand launch arguments to a WebView2 app.)
     await browser.deleteSession();
     await waitFor(() => appPids().length === 0, { timeout: 15000, msg: "Flo to quit" });
     const tokens = ctx().mock.state.tokens.size;
-    const code = ctx().mock.issueCode(null);
-    openUrlViaOs(`flo://auth?code=${code}`);
+    const code = ctx().mock.issueCode(started.state);
+    openUrlViaOs(`flo://auth?code=${code}&state=${started.state}`);
     await waitFor(() => ctx().mock.state.tokens.size > tokens, { timeout: 30000, msg: "the started Flo to exchange the link's code" });
+    assert.equal(ctx().mock.state.exchanges.at(-1).verifier, true, "with the verifier it kept from before it quit");
     await sleep(2000); // let it store the session
     killApp();
     await waitFor(() => appPids().length === 0, { timeout: 15000, msg: "the link-started Flo to quit" });

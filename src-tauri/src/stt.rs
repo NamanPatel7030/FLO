@@ -72,7 +72,16 @@ pub struct ModelSpec {
 impl ModelSpec {
     #[allow(clippy::too_many_arguments)]
     const fn whisper(id: &'static str, file: &'static str, label: &'static str, size_mb: u64, languages: &'static str, tier: Tier, speed: &'static str, accuracy: &'static str) -> Self {
-        Self { id, file, label, size_mb, languages, tier, speed, accuracy, engine: Engine::Whisper, repo: "ggerganov/whisper.cpp", rev: "main", parts: &[], best_for: "", only_langs: &[], hf_convert: false }
+        Self { id, file, label, size_mb, languages, tier, speed, accuracy, engine: Engine::Whisper, repo: "ggerganov/whisper.cpp", rev: WHISPER_REV, parts: &[], best_for: "", only_langs: &[], hf_convert: false }
+    }
+
+    /// The published size and SHA-256 of a single-file model (None for multi-file models, whose
+    /// parts carry their own).
+    pub fn pin(&self) -> Option<&'static FilePin> {
+        if !self.parts.is_empty() {
+            return None;
+        }
+        SINGLE_FILE_PINS.iter().find(|p| p.file == self.file)
     }
 
     /// Where `name` (a part, or the single file) is downloaded from.
@@ -85,6 +94,39 @@ impl ModelSpec {
     pub fn available(&self) -> bool {
         matches!(self.engine, Engine::Whisper) || crate::asr_onnx::supported()
     }
+}
+
+/// The commit of huggingface.co/ggerganov/whisper.cpp the single-file Whisper models come from
+/// (not `main`, which can change under us).
+pub const WHISPER_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
+
+/// A single-file model exactly as published at `WHISPER_REV`.
+pub struct FilePin {
+    pub file: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// Size and SHA-256 of every single-file Whisper model (the Git LFS object ids at `WHISPER_REV`,
+/// each re-computed from the downloaded file). A download that doesn't match is deleted.
+pub const SINGLE_FILE_PINS: &[FilePin] = &[
+    FilePin { file: "ggml-small-q5_1.bin", bytes: 190_085_487, sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb" },
+    FilePin { file: "ggml-large-v3-turbo-q5_0.bin", bytes: 574_041_195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" },
+    FilePin { file: "ggml-large-v3-turbo.bin", bytes: 1_624_555_275, sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69" },
+    FilePin { file: "ggml-small.bin", bytes: 487_601_967, sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" },
+    FilePin { file: "ggml-base.en.bin", bytes: 147_964_211, sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002" },
+    FilePin { file: "ggml-large-v3-q5_0.bin", bytes: 1_081_140_203, sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1" },
+];
+
+/// A finished download must be the published file, byte for byte. If it isn't (swapped on the
+/// way, a changed upstream file, a damaged disk write) it is deleted and never loaded.
+pub fn verify_download(path: &Path, bytes: u64, sha256: &str) -> Result<()> {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size != bytes || !sha256_file(path).is_ok_and(|sum| sum.eq_ignore_ascii_case(sha256)) {
+        let _ = std::fs::remove_file(path);
+        bail!("The downloaded model didn't match the published file, so it was deleted. Try again.");
+    }
+    Ok(())
 }
 
 /// What a fresh install uses: Whisper Small, 5-bit quantized (190 MB). Multilingual, so English,
@@ -396,6 +438,14 @@ pub async fn download_model(egress: &Egress, models_dir: &Path, id: &str, progre
     drop(f);
     if !download_complete(received, expected) {
         bail!("The download stopped early. Check your connection and try again.");
+    }
+    // pinned size + SHA-256 before the file gets its real name (E2E test builds serve a small
+    // stand-in model from the local mock instead of the published file)
+    if crate::e2e::model_url(s.file).is_none() {
+        if let Some(pin) = s.pin() {
+            let t = tmp.clone();
+            tokio::task::spawn_blocking(move || verify_download(&t, pin.bytes, pin.sha256)).await??;
+        }
     }
     tokio::fs::rename(&tmp, models_dir.join(s.file)).await?;
     egress.record(&url, Purpose::ModelDownload, received - offset);
@@ -4000,6 +4050,47 @@ mod tier_tests {
         } else {
             assert!(row(&d).is_none(), "not offered where it can't run");
         }
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn single_file_models_are_pinned_to_a_commit_and_a_hash() {
+        let hex = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        assert!(hex(WHISPER_REV, 40));
+        for m in MODELS {
+            assert!(hex(m.rev, 40), "{}: pinned to a commit, not a branch", m.id);
+            if m.parts.is_empty() {
+                let p = m.pin().unwrap_or_else(|| panic!("{} has no pinned hash", m.id));
+                assert!(hex(p.sha256, 64), "{}", m.id);
+                let mb = p.bytes as f64 / 1e6;
+                assert!((mb - m.size_mb as f64).abs() <= m.size_mb as f64 * 0.02, "{}: {mb} MB vs {}", m.id, m.size_mb);
+                assert!(m.url(m.file).contains(&format!("/resolve/{WHISPER_REV}/{}", m.file)) || crate::e2e::model_url(m.file).is_some());
+            } else {
+                assert!(m.pin().is_none());
+            }
+        }
+        assert_eq!(SINGLE_FILE_PINS.len(), MODELS.iter().filter(|m| m.parts.is_empty()).count());
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_is_deleted() {
+        let d = std::env::temp_dir().join(format!("flo-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let f = d.join("model.part");
+        std::fs::write(&f, "abc").unwrap();
+        assert!(verify_download(&f, 3, abc).is_ok());
+        assert!(f.exists());
+        // right size, other bytes (a swapped file)
+        std::fs::write(&f, "abd").unwrap();
+        assert!(verify_download(&f, 3, abc).unwrap_err().to_string().contains("didn't match"));
+        assert!(!f.exists(), "deleted, so it can never be renamed into place or loaded");
+        // wrong size
+        std::fs::write(&f, "abcd").unwrap();
+        assert!(verify_download(&f, 3, abc).is_err());
+        assert!(!f.exists());
+        // nothing there
+        assert!(verify_download(&f, 3, abc).is_err());
         std::fs::remove_dir_all(d).ok();
     }
 

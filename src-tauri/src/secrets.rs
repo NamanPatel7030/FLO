@@ -397,6 +397,26 @@ pub fn hook_token() -> Result<String> {
     Ok(t)
 }
 
+/// Are two secrets equal? Takes the same time wherever they differ (no early exit), so a caller
+/// can't learn a token byte by byte from how long the answer takes.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod ct_tests {
+    #[test]
+    fn secrets_compare_exactly() {
+        assert!(super::ct_eq(b"abc123", b"abc123"));
+        assert!(!super::ct_eq(b"abc123", b"abc124"));
+        assert!(!super::ct_eq(b"abc123", b"abc12"));
+        assert!(!super::ct_eq(b"", b""), "an empty token never matches");
+    }
+}
+
 #[cfg(test)]
 mod file_fallback_tests {
     #[test]

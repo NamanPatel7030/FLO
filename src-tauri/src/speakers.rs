@@ -17,6 +17,8 @@ pub const MODEL_FILE: &str = "3dspeaker_speech_campplus_sv_zh_en_16k-common_adva
 pub const MODEL_URL: &str =
     "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
 pub const MODEL_BYTES: u64 = 28_281_164;
+/// SHA-256 of that file at the pinned commit (its Git LFS object id, re-computed from a download).
+pub const MODEL_SHA256: &str = "aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2";
 
 /// Same voice within one meeting (online assignment / agglomerative merge).
 pub const SAME_SPEAKER: f32 = 0.50;
@@ -60,6 +62,9 @@ pub async fn download_model(egress: &Egress, models_dir: &Path) -> Result<()> {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(anyhow!("speaker model download incomplete ({received} of {MODEL_BYTES} bytes)"));
     }
+    // the published file, byte for byte, or it is deleted (never loaded)
+    let t = tmp.clone();
+    tokio::task::spawn_blocking(move || crate::stt::verify_download(&t, MODEL_BYTES, MODEL_SHA256)).await??;
     tokio::fs::rename(&tmp, model_path(models_dir)).await?;
     egress.record(MODEL_URL, Purpose::ModelDownload, received);
     Ok(())

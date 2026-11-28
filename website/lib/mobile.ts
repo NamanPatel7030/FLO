@@ -426,8 +426,10 @@ export async function queueAction(userId: string, deviceId: string | null, a: Ac
   const db = sql();
   await db`delete from app.mobile_actions where user_id = ${userId} and created_at < now() - interval '1 day'`;
   const value = a.value === null ? null : db.json(a.value as postgres.JSONValue);
+  // the phone's signature (made with the key from the pairing QR): carried to the computer, never checked here
+  const proof = a.proof ? db.json(a.proof as unknown as postgres.JSONValue) : null;
   const [r] = await db<ActionRow[]>`
-    insert into app.mobile_actions (user_id, device_id, kind, target, value) values (${userId}, ${deviceId}, ${a.kind}, ${a.target}, ${value})
+    insert into app.mobile_actions (user_id, device_id, kind, target, value, proof) values (${userId}, ${deviceId}, ${a.kind}, ${a.target}, ${value}, ${proof})
     returning id, kind, target, value, status, message, created_at`;
   return toAction(r);
 }
@@ -442,8 +444,8 @@ export async function recentActions(userId: string): Promise<PhoneAction[]> {
 }
 
 /** Desktop: take pending actions (each handed out once; stale 'taken' ones retry after a minute; older than 10 minutes are dropped). */
-export async function takeActions(userId: string, limit = 20): Promise<PhoneAction[]> {
-  const rows = await sql()<ActionRow[]>`
+export async function takeActions(userId: string, limit = 20): Promise<(PhoneAction & { proof?: unknown })[]> {
+  const rows = await sql()<(ActionRow & { proof: unknown })[]>`
     update app.mobile_actions set status = 'taken', taken_at = now()
      where id in (
        select id from app.mobile_actions
@@ -452,8 +454,9 @@ export async function takeActions(userId: string, limit = 20): Promise<PhoneActi
           and created_at > now() - interval '10 minutes'
         order by id limit ${limit}
         for update skip locked)
-    returning id, kind, target, value, status, message, created_at`;
-  return rows.map(toAction).sort((a, b) => a.id - b.id);
+    returning id, kind, target, value, status, message, created_at, proof`;
+  // only the computer gets the proof (it is what it checks before acting)
+  return rows.map((r) => (r.proof ? { ...toAction(r), proof: r.proof } : toAction(r))).sort((a, b) => a.id - b.id);
 }
 
 /** Desktop: finish an action. Returns null if it isn't this user's. */

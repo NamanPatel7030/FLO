@@ -522,6 +522,149 @@ pub fn windows_checks(p: &WindowsProbe) -> Vec<crate::model::PermCheck> {
     ]
 }
 
+// ── launching apps by name (the name comes from the AI model or from speech) ─────────────────
+
+/// An app name Flo may hand to the OS launcher, or None. A plain name only: letters, digits,
+/// spaces and a few marks; never a path, a drive, a URL, an option (`-x`), a hidden file or a
+/// script / shortcut / installer file. ("Visual Studio Code", "Notepad++", "Paint.NET" pass;
+/// `..\x.exe`, `\\host\share\x`, `calc & del`, `http://…`, `run.bat` don't.)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn safe_app_name(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 80 || n.starts_with('-') || n.starts_with('.') {
+        return None;
+    }
+    if !n.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '+' | '&' | '\'' | '(' | ')')) {
+        return None;
+    }
+    const NOT_APPS: &[&str] = &[".bat", ".cmd", ".com", ".scr", ".pif", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".hta", ".lnk", ".url", ".msi", ".reg", ".cpl", ".jar", ".sh", ".desktop"];
+    let lower = n.to_lowercase();
+    if NOT_APPS.iter().any(|e| lower.ends_with(e)) {
+        return None;
+    }
+    Some(n.to_string())
+}
+
+/// One argument (a folder) for a Windows command line, quoted so it is read back as exactly one
+/// argument. None when it can't be (a quote or a control character: not a real path).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn win_quote_arg(arg: &str) -> Option<String> {
+    if arg.is_empty() || arg.contains('"') || arg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // backslashes right before the closing quote would escape it: double them
+    let trailing = arg.chars().rev().take_while(|c| *c == '\\').count();
+    Some(format!("\"{arg}{}\"", "\\".repeat(trailing)))
+}
+
+/// A desktop-entry id (`firefox` for firefox.desktop): what `gtk-launch` takes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_desktop_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && !s.starts_with('-') && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+/// The installed desktop entry for an app name → (id, file). Looked up among the `.desktop`
+/// files in `app_dirs` only: by file name ("firefox", "org.mozilla.firefox" for "Firefox") or by
+/// the entry's own `Name=`. Nothing that isn't an installed launcher can be started this way, and
+/// the name itself is never run as a program.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn desktop_entry_for(name: &str, app_dirs: &[std::path::PathBuf]) -> Option<(String, std::path::PathBuf)> {
+    let want = safe_app_name(name)?.to_lowercase();
+    let dashed = want.replace(' ', "-");
+    let squashed = want.replace(' ', "");
+    // lower is better: exact file name, its last dotted part, then the entry's display name
+    let mut best: Option<(u8, String, std::path::PathBuf)> = None;
+    for dir in app_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut files: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "desktop")).collect();
+        files.sort();
+        for p in files {
+            let Some(id) = p.file_stem().and_then(|s| s.to_str()).filter(|s| is_desktop_id(s)).map(String::from) else { continue };
+            let lid = id.to_lowercase();
+            let last = lid.rsplit('.').next().unwrap_or(&lid).to_string();
+            let rank = if lid == want || lid == dashed || lid == squashed {
+                0
+            } else if last == want || last == dashed || last == squashed {
+                1
+            } else if desktop_entry_name(&p).is_some_and(|n| n.to_lowercase() == want) {
+                2
+            } else {
+                continue;
+            };
+            if best.as_ref().map_or(true, |(r, _, _)| rank < *r) {
+                best = Some((rank, id, p));
+            }
+        }
+    }
+    best.map(|(_, id, p)| (id, p))
+}
+
+/// `Name=` of a desktop entry's main section (the first 64 KB are enough).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn desktop_entry_name(file: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(file).ok()?.take(64 * 1024).read_to_string(&mut text).ok()?;
+    let mut in_main = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+        } else if in_main {
+            if let Some(v) = line.strip_prefix("Name=") {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+// ── private scratch files ────────────────────────────────────────────────────────────────────
+
+/// Deletes the file when dropped, on every way out of a function.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct RemoveOnDrop(pub std::path::PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A new file only this user can read (0600), in the per-user runtime folder (`$XDG_RUNTIME_DIR`:
+/// owned by the user, 0700, in memory) or, without one, in `fallback` (made 0700). Never in the
+/// shared /tmp, and never an existing file or link (`create_new`).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn private_temp_file(runtime_dir: Option<&std::path::Path>, fallback: &std::path::Path, name: &str) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = match runtime_dir.filter(|d| d.is_absolute() && d.is_dir()) {
+        Some(d) => d.to_path_buf(),
+        None => {
+            std::fs::create_dir_all(fallback)?;
+            std::fs::set_permissions(fallback, std::fs::Permissions::from_mode(0o700))?;
+            fallback.to_path_buf()
+        }
+    };
+    let path = dir.join(name);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    Ok((path, file))
+}
+
+/// A screenshot as a PNG that only this user can read, for an on-device OCR tool to open. The
+/// caller deletes it right after (`RemoveOnDrop`).
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn write_private_png(rgba: &[u8], w: u32, h: u32, runtime_dir: Option<&std::path::Path>, fallback: &std::path::Path) -> Option<RemoveOnDrop> {
+    use std::io::Write;
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
+    let (path, file) = private_temp_file(runtime_dir, fallback, &format!("flo-ocr-{}.png", uuid::Uuid::new_v4().simple())).ok()?;
+    let guard = RemoveOnDrop(path);
+    let mut out = std::io::BufWriter::new(file);
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    out.flush().ok()?;
+    Some(guard)
+}
+
 /// ~/.config/autostart entry that opens Flo at login.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn autostart_desktop_entry(exe: &str) -> String {
@@ -533,6 +676,120 @@ pub fn autostart_desktop_entry(exe: &str) -> String {
 mod tests {
     use super::*;
     use crate::hotkey::PcKey;
+
+    #[test]
+    fn only_plain_app_names_reach_the_launcher() {
+        for ok in ["Safari", "Visual Studio Code", "Notepad++", "Paint.NET", "1Password 7", "AT&T Connect", "Microsoft Edge (Beta)", "Яндекс Музыка", "calc.exe"] {
+            assert_eq!(safe_app_name(ok).as_deref(), Some(ok), "{ok}");
+        }
+        assert_eq!(safe_app_name("  Slack  ").as_deref(), Some("Slack"));
+        for bad in [
+            "",
+            "   ",
+            "calc & del /q C:\\Users",   // what `cmd /C start` used to interpret
+            "notepad | more",
+            "%COMSPEC%",
+            "a^b",
+            "\"quoted\"",
+            "C:\\Windows\\System32\\cmd.exe",
+            "\\\\evil\\share\\run.exe",
+            "../../bin/sh",
+            "/usr/bin/rm",
+            "http://example.com/x",
+            "ms-settings:privacy",
+            "-rf",
+            "--gapplication-service",
+            ".hidden",
+            "run.bat",
+            "x.CMD",
+            "evil.ps1",
+            "thing.lnk",
+            "app.desktop",
+            "setup.msi",
+            "two\nlines",
+            "semi;colon",
+            "back`tick",
+            "$(id)",
+        ] {
+            assert_eq!(safe_app_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(safe_app_name(&"a".repeat(81)), None);
+    }
+
+    #[test]
+    fn a_folder_is_one_windows_argument() {
+        assert_eq!(win_quote_arg("C:\\Users\\Ada\\my project").as_deref(), Some("\"C:\\Users\\Ada\\my project\""));
+        // a trailing backslash must not swallow the closing quote
+        assert_eq!(win_quote_arg("C:\\").as_deref(), Some("\"C:\\\\\""));
+        assert_eq!(win_quote_arg("C:\\x\" & calc"), None);
+        assert_eq!(win_quote_arg("a\nb"), None);
+        assert_eq!(win_quote_arg(""), None);
+    }
+
+    #[test]
+    fn linux_launches_installed_desktop_entries_only() {
+        let d = std::env::temp_dir().join(format!("flo-apps-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("firefox.desktop"), "[Desktop Entry]\nName=Firefox Web Browser\nExec=firefox %u\n").unwrap();
+        std::fs::write(a.join("org.gnome.Nautilus.desktop"), "[Desktop Entry]\nName=Files\nExec=nautilus\n").unwrap();
+        std::fs::write(b.join("code.desktop"), "[Desktop Action new]\nName=New Window\n[Desktop Entry]\nName=Visual Studio Code\nExec=code\n").unwrap();
+        std::fs::write(b.join("-evil.desktop"), "[Desktop Entry]\nName=Evil\nExec=x\n").unwrap();
+        std::fs::write(b.join("notes.txt"), "Name=Firefox").unwrap();
+        let dirs = [a.clone(), b.clone(), d.join("missing")];
+        let id = |n: &str| desktop_entry_for(n, &dirs).map(|(id, _)| id);
+        assert_eq!(id("Firefox").as_deref(), Some("firefox"));
+        assert_eq!(id("firefox").as_deref(), Some("firefox"));
+        assert_eq!(id("Nautilus").as_deref(), Some("org.gnome.Nautilus"), "the last part of a reverse-DNS id");
+        assert_eq!(id("Files").as_deref(), Some("org.gnome.Nautilus"), "the entry's display name");
+        assert_eq!(id("Visual Studio Code").as_deref(), Some("code"), "Name= of the main section, not of an action");
+        assert_eq!(desktop_entry_for("code", &dirs).map(|(_, p)| p), Some(b.join("code.desktop")));
+        // not installed → nothing (the old code then ran the name as a program)
+        assert_eq!(id("sh"), None);
+        assert_eq!(id("rm"), None);
+        assert_eq!(id("New Window"), None);
+        // an entry whose id would be read as an option by gtk-launch is never returned
+        assert_eq!(id("Evil"), None);
+        // and unsafe names never get as far as the folders
+        assert_eq!(id("../a/firefox"), None);
+        assert_eq!(id("-evil"), None);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ocr_screenshot_is_private_and_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("flo-ocr-test-{}", uuid::Uuid::new_v4()));
+        let runtime = d.join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let fallback = d.join("cache").join("flo");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let px = vec![255u8; 4 * 4 * 4];
+        // with a runtime folder: the file is there, 0600, a real PNG, and gone when the guard drops
+        let g = write_private_png(&px, 4, 4, Some(&runtime), &fallback).unwrap();
+        let p = g.0.clone();
+        assert!(p.starts_with(&runtime) && !fallback.exists());
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(&std::fs::read(&p).unwrap()[1..4], b"PNG");
+        drop(g);
+        assert!(!p.exists());
+        // without one (or a bogus one): a 0700 folder of our own, never the shared temp folder
+        for rt in [None, Some(std::path::Path::new("relative/dir")), Some(d.join("nope").as_path())] {
+            let g = write_private_png(&px, 4, 4, rt, &fallback).unwrap();
+            assert!(g.0.starts_with(&fallback));
+            assert_eq!(mode(&fallback), 0o700);
+            assert_eq!(mode(&g.0), 0o600);
+        }
+        // an existing file (or a link someone planted) is never reused
+        let (taken, _f) = private_temp_file(Some(&runtime), &fallback, "x.png").unwrap();
+        assert!(private_temp_file(Some(&runtime), &fallback, "x.png").is_err());
+        assert!(taken.exists());
+        // a bad image writes nothing
+        assert!(write_private_png(&px, 400, 4, Some(&runtime), &fallback).is_none());
+        std::fs::remove_dir_all(d).ok();
+    }
 
     #[test]
     fn linux_env_prefers_xwayland_and_never_overrides_the_user() {

@@ -37,8 +37,38 @@ pub fn session_status(ev: &ClaudeEvent) -> Option<Option<&'static str>> {
 /// for GUI-launched apps' child processes) and $TERM_PROGRAM, so "Open" can jump back to it.
 pub fn hook_command(port: u16, token: &str) -> String {
     format!(
-        "curl -s -m 2 -X POST -H \"Content-Type: application/json\" --data-binary @- \"http://127.0.0.1:{port}/claude/hook?token={token}&src={MARKER}&bundle=${{__CFBundleIdentifier:-}}&term=${{TERM_PROGRAM:-}}&pid=$PPID\" >/dev/null 2>&1 || exit 0"
+        "curl -s -m 2 -X POST -H \"Content-Type: application/json\" -H \"{TOKEN_HEADER}: {token}\" --data-binary @- \"http://127.0.0.1:{port}/claude/hook?src={MARKER}&bundle=${{__CFBundleIdentifier:-}}&term=${{TERM_PROGRAM:-}}&pid=$PPID\" >/dev/null 2>&1 || exit 0"
     )
+}
+
+/// The hook token travels in this header (not in the URL, which ends up in more places). Hooks
+/// installed by older builds, and the documented webhook for other tools, still send `?token=`.
+pub const TOKEN_HEADER: &str = "X-Flo-Token";
+
+/// Is this request really one of Flo's hooks on this computer? Decided before anything else is
+/// done for the caller:
+/// * a POST;
+/// * addressed to this listener by its loopback name (`Host: 127.0.0.1:<port>`): a web page that
+///   reaches us through a DNS name pointed at 127.0.0.1 sends that name instead;
+/// * not from a browser page (those send `Origin`; curl doesn't);
+/// * with the hook token (header, or `?token=` from older hooks), compared in constant time.
+pub fn hook_request_allowed(post: bool, host: Option<&str>, origin: Option<&str>, header_token: Option<&str>, query_token: Option<&str>, port: u16, want: &str) -> bool {
+    if !post || origin.is_some() {
+        return false;
+    }
+    let host = host.map(|h| h.trim().to_ascii_lowercase()).unwrap_or_default();
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") && host != format!("[::1]:{port}") {
+        return false;
+    }
+    let got = header_token.map(str::trim).or(query_token).unwrap_or("");
+    secrets::ct_eq(got.as_bytes(), want.as_bytes())
+}
+
+/// The log line for a permission question: which kind of tool, never what it was asked to do
+/// (a Bash command or a file path can hold secrets).
+pub fn permission_log(tool: &str) -> String {
+    let tool: String = tool.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect();
+    format!("claude permission asked ({})", if tool.is_empty() { "a tool" } else { &tool })
 }
 
 fn safe_ident(s: &str) -> Option<String> {
@@ -259,7 +289,7 @@ pub const REWAKE_HOOK_TIMEOUT_SECS: u64 = REWAKE_WAIT_SECS + 120;
 /// nothing happens). The reply is only ever printed, never run.
 pub fn reply_wait_command(port: u16, token: &str) -> String {
     format!(
-        "out=$(curl -s -m {REWAKE_WAIT_SECS} -X POST -H \"Content-Type: application/json\" --data-binary @- \"http://127.0.0.1:{port}/claude/reply-wait?token={token}&src={MARKER}&pid=$PPID\" 2>/dev/null) || exit 0; [ -n \"$out\" ] || exit 0; printf '%s\\n' \"$out\" >&2; exit 2"
+        "out=$(curl -s -m {REWAKE_WAIT_SECS} -X POST -H \"Content-Type: application/json\" -H \"{TOKEN_HEADER}: {token}\" --data-binary @- \"http://127.0.0.1:{port}/claude/reply-wait?src={MARKER}&pid=$PPID\" 2>/dev/null) || exit 0; [ -n \"$out\" ] || exit 0; printf '%s\\n' \"$out\" >&2; exit 2"
     )
 }
 
@@ -272,7 +302,7 @@ pub const PERMISSION_WAIT_SECS: u64 = 120;
 /// running, or you answer in the terminal, it prints nothing and exits 0, so the normal prompt shows.
 pub fn permission_command(port: u16, token: &str) -> String {
     format!(
-        "curl -s -m 590 -X POST -H \"Content-Type: application/json\" --data-binary @- \"http://127.0.0.1:{port}/claude/permission?token={token}&src={MARKER}&bundle=${{__CFBundleIdentifier:-}}&term=${{TERM_PROGRAM:-}}&pid=$PPID\" 2>/dev/null || true"
+        "curl -s -m 590 -X POST -H \"Content-Type: application/json\" -H \"{TOKEN_HEADER}: {token}\" --data-binary @- \"http://127.0.0.1:{port}/claude/permission?src={MARKER}&bundle=${{__CFBundleIdentifier:-}}&term=${{TERM_PROGRAM:-}}&pid=$PPID\" 2>/dev/null || true"
     )
 }
 
@@ -481,7 +511,7 @@ fn ask_permission(st: &Shared, req: tiny_http::Request, body: &Value) {
     let project = std::path::Path::new(cwd).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Claude Code".into());
     let tool = body["tool_name"].as_str().unwrap_or("a tool");
     let summary = permission_summary(tool, &body["tool_input"]);
-    log::info!("claude permission asked: {project}: {summary}");
+    log::info!("{}", permission_log(tool));
     // who's asking: the card names the session (project / tool / terminal) and can focus its window
     let session_id = body["session_id"].as_str().unwrap_or("");
     let known = if session_id.is_empty() { None } else { st.db.get_claude_session(session_id).ok().flatten() };
@@ -957,9 +987,24 @@ pub fn spawn_listener(st: Shared) {
                 let ok_path = url.starts_with("/claude/hook") || is_agent || is_permission || is_reply_wait;
                 let parsed = url::Url::parse(&format!("http://x{url}")).ok();
                 let q = |name: &str| parsed.as_ref().and_then(|u| u.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.to_string()));
-                let ok_token = q("token").as_deref() == Some(token.as_str());
+                // who is asking, before anything is done for them (no body read, no process walk)
+                let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
+                let allowed = ok_path
+                    && hook_request_allowed(
+                        req.method() == &tiny_http::Method::Post,
+                        header("Host").as_deref(),
+                        header("Origin").as_deref(),
+                        header(TOKEN_HEADER).as_deref(),
+                        q("token").as_deref(),
+                        st.claude_port,
+                        &token,
+                    );
+                if !allowed {
+                    let _ = req.respond(tiny_http::Response::from_string("forbidden").with_status_code(403));
+                    continue;
+                }
                 let pid = q("pid").and_then(|p| p.parse::<i32>().ok());
-                if req.method() == &tiny_http::Method::Post && ok_token && is_reply_wait {
+                if is_reply_wait {
                     // the background Stop hook: no process-tree walk needed, just wait
                     let mut body = String::new();
                     let _ = req.as_reader().take(1024 * 1024).read_to_string(&mut body);
@@ -971,10 +1016,6 @@ pub fn spawn_listener(st: Shared) {
                 // most reliable: walk the Claude process tree up to the hosting .app
                 if let Some(app) = q("pid").and_then(|p| p.parse::<i32>().ok()).and_then(crate::platform::host_app_of) {
                     bundle = Some(app);
-                }
-                if req.method() != &tiny_http::Method::Post || !ok_path || !ok_token {
-                    let _ = req.respond(tiny_http::Response::from_string("forbidden").with_status_code(403));
-                    continue;
                 }
                 let mut body = String::new();
                 let _ = req.as_reader().take(1024 * 1024).read_to_string(&mut body);
@@ -1273,6 +1314,58 @@ mod tests {
         assert_eq!(open_target(Some("bad; rm -rf"), None), None);
         assert_eq!(open_target(None, None), None);
         assert!(hook_command(1, "t").contains("bundle=${__CFBundleIdentifier:-}"));
+        // the token is a header in every hook Flo installs; the URL carries none
+        for cmd in [hook_command(47621, "s3cret"), permission_command(47621, "s3cret"), reply_wait_command(47621, "s3cret")] {
+            assert!(cmd.contains("-H \"X-Flo-Token: s3cret\""), "{cmd}");
+            assert!(!cmd.contains("token=") && cmd.matches("s3cret").count() == 1, "{cmd}");
+            assert!(cmd.contains("src=flo-flow-hook"), "still recognised as Flo's hook: {cmd}");
+        }
+    }
+
+    #[test]
+    fn only_flos_own_hooks_reach_the_listener() {
+        let ok = |post, host, origin, header, query| hook_request_allowed(post, host, origin, header, query, 47621, "tok-abc");
+        // the hook Flo installs now (header) and the ones older builds installed (query)
+        assert!(ok(true, Some("127.0.0.1:47621"), None, Some("tok-abc"), None));
+        assert!(ok(true, Some("127.0.0.1:47621"), None, None, Some("tok-abc")));
+        assert!(ok(true, Some("localhost:47621"), None, Some("tok-abc"), None));
+        assert!(ok(true, Some("LOCALHOST:47621"), None, Some(" tok-abc "), None));
+        // wrong, missing or empty token
+        assert!(!ok(true, Some("127.0.0.1:47621"), None, Some("tok-abd"), None));
+        assert!(!ok(true, Some("127.0.0.1:47621"), None, None, None));
+        assert!(!ok(true, Some("127.0.0.1:47621"), None, Some(""), Some("")));
+        assert!(!ok(true, Some("127.0.0.1:47621"), None, Some("tok-ab"), None));
+        // a wrong header isn't rescued by the query
+        assert!(!ok(true, Some("127.0.0.1:47621"), None, Some("nope"), Some("tok-abc")));
+        // not a POST
+        assert!(!ok(false, Some("127.0.0.1:47621"), None, Some("tok-abc"), None));
+        // a web page: through a DNS name that points here, another port, or with an Origin
+        assert!(!ok(true, Some("evil.example.com:47621"), None, Some("tok-abc"), None));
+        assert!(!ok(true, Some("127.0.0.1.evil.example.com:47621"), None, Some("tok-abc"), None));
+        assert!(!ok(true, Some("127.0.0.1:8080"), None, Some("tok-abc"), None));
+        assert!(!ok(true, Some("127.0.0.1"), None, Some("tok-abc"), None));
+        assert!(!ok(true, None, None, Some("tok-abc"), None));
+        assert!(!ok(true, Some("127.0.0.1:47621"), Some("https://evil.example.com"), Some("tok-abc"), None));
+        assert!(!ok(true, Some("127.0.0.1:47621"), Some("null"), Some("tok-abc"), None));
+        // an unset token never matches anything
+        assert!(!hook_request_allowed(true, Some("127.0.0.1:1"), None, Some(""), None, 1, ""));
+    }
+
+    #[test]
+    fn the_log_names_the_tool_never_the_command() {
+        let line = permission_log("Bash");
+        assert_eq!(line, "claude permission asked (Bash)");
+        // the summary shown in the notch has the command; the log line is built without it
+        let summary = permission_summary("Bash", &json!({ "command": "curl -H 'Authorization: Bearer sk-live-123' https://api.example.com" }));
+        assert!(summary.contains("sk-live-123"));
+        assert!(!line.contains("sk-live") && !line.contains("curl"));
+        // a tool name is not a place to smuggle text into the log either
+        assert_eq!(permission_log("Bash\n2026-01-01 [ERROR] forged line; rm -rf /"), "claude permission asked (Bash2026-01-01ERRORforgedlinerm-rf)");
+        assert_eq!(permission_log(""), "claude permission asked (a tool)");
+    }
+
+    #[test]
+    fn open_target_accepts_app_paths_only_under_applications() {
         assert!(hook_command(1, "t").contains("&pid=$PPID"));
         assert_eq!(
             open_target(Some("/Applications/Visual Studio Code.app"), None),
@@ -1371,7 +1464,8 @@ mod tests {
     #[test]
     fn rewake_hook_waits_in_the_background_and_wakes_claude_with_exit_2() {
         let cmd = reply_wait_command(47621, "tok");
-        assert!(cmd.contains("/claude/reply-wait?token=tok&src=flo-flow-hook"));
+        assert!(cmd.contains("/claude/reply-wait?src=flo-flow-hook"));
+        assert!(cmd.contains("-H \"X-Flo-Token: tok\""), "the token goes in a header, not the URL");
         assert!(cmd.contains("&pid=$PPID"));
         assert!(cmd.contains("printf '%s\\n' \"$out\" >&2; exit 2"), "{cmd}");
         assert!(!cmd.contains("eval"), "the reply is printed, never run");

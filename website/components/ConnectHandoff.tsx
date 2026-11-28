@@ -4,14 +4,14 @@ import { useEffect, useState } from "react";
 import { Check, Copy, ExternalLink, Loader2 } from "lucide-react";
 
 /** Signed-in website → one-time code for the desktop app (flo:// link + copyable fallback). */
-export function ConnectHandoff({ state, email }: { state: string; email: string }) {
+export function ConnectHandoff({ state, challenge, email }: { state: string; challenge: string | null; email: string }) {
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    fetch("/api/app/handoff", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ state }) })
+    fetch("/api/app/handoff", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(challenge ? { state, challenge } : { state }) })
       .then(async (r) => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || "Couldn't create a sign-in code.");
@@ -26,7 +26,7 @@ export function ConnectHandoff({ state, email }: { state: string; email: string 
     return () => {
       alive = false;
     };
-  }, [state]);
+  }, [state, challenge]);
 
   const link = code ? `flo://auth?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}` : "#";
 

@@ -81,6 +81,8 @@ test("pairing dialog: QR + 6-digit code + countdown; the phone shows up in the l
   await expect(phones.getByTestId("phone-row")).toHaveCount(1);
   await expect(phones.getByTestId("phone-row").first()).toContainText("Pixel 8");
   await expect(phones.getByTestId("phone-row").first()).toContainText("Android · last seen");
+  // a phone paired before pairing keys existed can't approve or reply until it is paired again
+  await expect(phones.getByTestId("phone-row").first().getByTestId("phone-limited")).toContainText("pair it again by scanning the code");
 
   await phones.getByRole("button", { name: "Pair your Android phone" }).click();
   const dlg = page.getByTestId("pair-dialog");

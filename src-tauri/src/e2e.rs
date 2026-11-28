@@ -124,6 +124,9 @@ pub struct Info {
     tray: bool,
     signed_in: bool,
     data_dir: String,
+    /// the browser sign-in in progress: [state, PKCE challenge]. Both travel through the browser
+    /// anyway; the verifier is never exposed, not even to the tests.
+    pending_sign_in: Option<(String, String)>,
 }
 
 fn guard() -> Result<(), String> {
@@ -155,6 +158,7 @@ pub fn e2e_info(app: tauri::AppHandle, st: tauri::State<'_, crate::state::Shared
         tray: app.tray_by_id("flo").is_some(),
         signed_in: st.signed_in.load(std::sync::atomic::Ordering::SeqCst),
         data_dir: st.data_dir.display().to_string(),
+        pending_sign_in: crate::account::pending_public(&st.data_dir),
     })
 }
 

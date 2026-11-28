@@ -671,7 +671,8 @@ async fn run_steps(st: &Shared, goal: &str, t0: std::time::Instant) -> Result<En
             Ok(s) => s,
             Err(why) => {
                 fails += 1;
-                log::warn!("agent step {step}: unusable reply ({why}): {}", text::truncate_chars(&raw, 160));
+                // what went wrong and how long the reply was; never the model's reply itself
+                log::warn!("agent step {step}: unusable reply ({}; {} characters)", unusable_kind(&why), raw.chars().count());
                 history.push(format!("FAILED: {why}. Reply with exactly one JSON object like {{\"action\":\"click\",\"x\":100,\"y\":200,\"what\":\"...\"}}"));
                 if fails >= MAX_FAILS_IN_A_ROW {
                     bail!("The AI didn't return an action I could do. Try rephrasing the request.");
@@ -736,6 +737,18 @@ async fn run_steps(st: &Shared, goal: &str, t0: std::time::Instant) -> Result<En
         }
     }
     Ok(End::Done("Reached the step limit, so I stopped here.".into()))
+}
+
+/// Why a step couldn't be used, for the log: the kind of problem without the model's own words
+/// (`unknown action "…"` quotes the reply).
+pub fn unusable_kind(why: &str) -> &'static str {
+    if why.starts_with("unknown action") {
+        "unknown action"
+    } else if why.contains("needs") {
+        "a field is missing"
+    } else {
+        "not a step Flo can read"
+    }
 }
 
 #[cfg(test)]

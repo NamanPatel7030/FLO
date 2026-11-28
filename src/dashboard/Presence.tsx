@@ -239,6 +239,11 @@ function PhonesCard({ signedIn, away }: { signedIn: boolean; away: boolean }) {
                     <div className="text-[11.5px] text-faint">
                       {d.platform === "android" ? "Android" : d.platform} · last seen {relativeTime(d.lastSeen)}
                     </div>
+                    {!d.canAct && (
+                      <div className="mt-0.5 text-[11.5px] text-muted" data-testid="phone-limited">
+                        Notifications and to-dos only. To approve or reply from this phone, pair it again by scanning the code.
+                      </div>
+                    )}
                   </div>
                   {confirming === d.id ? (
                     <div className="flex shrink-0 items-center gap-1.5">

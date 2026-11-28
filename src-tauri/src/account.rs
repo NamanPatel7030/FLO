@@ -65,6 +65,12 @@ pub fn load_pending(data_dir: &std::path::Path, now: u64) -> Option<PendingSignI
     }
 }
 
+/// The public half of the sign-in in progress: (state, challenge). Never the verifier.
+#[cfg_attr(not(feature = "e2e"), allow(dead_code))]
+pub fn pending_public(data_dir: &std::path::Path) -> Option<(String, String)> {
+    load_pending(data_dir, now_secs()).map(|p| (p.state.clone(), crate::slack::challenge_of(&p.verifier)))
+}
+
 pub fn clear_pending(data_dir: &std::path::Path) {
     let _ = std::fs::remove_file(pending_path(data_dir));
 }
@@ -110,6 +116,67 @@ fn host_of(url: &str) -> Option<String> {
     url::Url::parse(url).ok()?.host_str().map(String::from)
 }
 
+/// An account server address the session token may be sent to, normalized (no trailing slash).
+/// https only, no `user:password@`, no query or fragment. Plain http is accepted for this
+/// computer alone (localhost / 127.0.0.1 / ::1: local development and the E2E mock). Empty = no
+/// account server.
+pub fn check_account_url(raw: &str) -> std::result::Result<String, &'static str> {
+    const BAD: &str = "The account server address must start with https:// and be a plain web address.";
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let u = url::Url::parse(raw).map_err(|_| BAD)?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("The account server address can't contain a user name or password.");
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(BAD);
+    }
+    let Some(host) = u.host() else { return Err(BAD) };
+    let loopback = match &host {
+        url::Host::Domain(d) => *d == "localhost",
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    match u.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        _ => return Err(BAD),
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+/// scheme + host + port: where the session token would go.
+fn origin_of(url: &str) -> Option<String> {
+    let u = url::Url::parse(url.trim()).ok()?;
+    Some(format!("{}://{}:{}", u.scheme(), u.host_str()?.to_ascii_lowercase(), u.port_or_known_default()?))
+}
+
+/// Do both addresses name the same server (so the session made for one is valid for the other)?
+pub fn same_server(a: &str, b: &str) -> bool {
+    match (origin_of(a), origin_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.trim() == b.trim(),
+        _ => false,
+    }
+}
+
+/// The account server changed: forget the session made for the old one (token, unfinished
+/// sign-in, paired-phone keys, cached answers). The caller has already saved settings without
+/// the cached user.
+pub fn drop_session(st: &Shared) {
+    let _ = secrets::delete_secret(TOKEN);
+    clear_pending(&st.data_dir);
+    crate::phone_trust::forget_all(&st.data_dir);
+    crate::cache::clear_personal();
+    log::info!("account: the account server changed; signed out");
+    let signed_in = cached_signed_in(st);
+    st.signed_in.store(signed_in, Ordering::SeqCst);
+    crate::set_island_visible(&st.app, signed_in);
+    st.emit(ev::ACCOUNT, json!({ "signedIn": signed_in }));
+}
+
 /// Allow-list the configured account host (call on start and when the setting changes).
 pub fn allow_host(st: &Shared) {
     if let Some(h) = host_of(&base(st)) {
@@ -146,6 +213,8 @@ fn parse_user(v: &Value) -> Option<AccountUser> {
 }
 
 fn remember(st: &Shared, token: &str, user: &AccountUser) -> Result<()> {
+    // signed in (by any route): a browser sign-in left unfinished can't be answered any more
+    clear_pending(&st.data_dir);
     secrets::set_secret(TOKEN, token)?;
     let mut s = st.settings();
     s.account_user = Some(user.clone());
@@ -241,10 +310,12 @@ pub async fn login(st: &Shared, email: &str, password: &str) -> Result<AccountUs
 }
 
 /// Start "Continue with Google": open the website, which hands back a one-time code.
-pub fn google_start(st: &Shared) -> Result<String> {
+/// Returns (state, challenge): both are public (they travel through the browser); the verifier stays here.
+pub fn google_start(st: &Shared) -> Result<(String, String)> {
     let p = begin_pending(&st.data_dir, now_secs())?;
     tauri_plugin_opener::open_url(connect_url(&base(st), &p), None::<&str>)?;
-    Ok(p.state)
+    let challenge = crate::slack::challenge_of(&p.verifier);
+    Ok((p.state, challenge))
 }
 
 /// The page the browser opens: the state and the S256 challenge, never the verifier.
@@ -271,6 +342,8 @@ pub async fn exchange(st: &Shared, code: &str, state: Option<&str>, from_link: b
 
 pub fn logout(st: &Shared) -> Result<()> {
     let _ = secrets::delete_secret(TOKEN);
+    clear_pending(&st.data_dir);
+    crate::phone_trust::forget_all(&st.data_dir);
     crate::cache::clear_personal();
     let mut s = st.settings();
     s.account_user = None;
@@ -337,6 +410,45 @@ mod link_tests {
 
     fn dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("flo-signin-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn the_account_server_must_be_https_without_credentials() {
+        assert_eq!(check_account_url("https://flo.example.com/"), Ok("https://flo.example.com".into()));
+        assert_eq!(check_account_url("  https://flo.example.com:8443/base  "), Ok("https://flo.example.com:8443/base".into()));
+        assert_eq!(check_account_url(""), Ok(String::new()));
+        // this computer only: local development and the E2E mock
+        assert_eq!(check_account_url("http://localhost:3000"), Ok("http://localhost:3000".into()));
+        assert_eq!(check_account_url("http://127.0.0.1:4010"), Ok("http://127.0.0.1:4010".into()));
+        assert_eq!(check_account_url("http://[::1]:3000"), Ok("http://[::1]:3000".into()));
+        for bad in [
+            "http://flo.example.com",            // the token would travel in the clear
+            "http://192.168.1.20:3000",
+            "http://localhost.evil.com",
+            "https://user:pw@flo.example.com",   // credentials in the address
+            "https://flo.hellonaman.com@evil.com",
+            "https://flo.example.com/?next=x",
+            "https://flo.example.com/#frag",
+            "ftp://flo.example.com",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "flo.example.com",
+            "https://",
+        ] {
+            assert!(check_account_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_different_server_means_a_different_session() {
+        assert!(same_server("https://flo.example.com", "https://flo.example.com/"));
+        assert!(same_server("https://flo.example.com", "https://FLO.example.com:443/x"));
+        assert!(same_server("", " "));
+        assert!(!same_server("https://flo.example.com", "https://evil.example.com"));
+        assert!(!same_server("https://flo.example.com", "https://flo.example.com:8443"));
+        assert!(!same_server("https://flo.example.com", "http://flo.example.com"));
+        assert!(!same_server("https://flo.example.com", ""));
+        assert!(!same_server("https://flo.example.com", "https://flo.example.com.evil.com"));
     }
 
     #[test]

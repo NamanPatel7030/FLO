@@ -247,7 +247,9 @@ export async function signInQuick() {
   await toMain();
   const st = await invoke("account_status");
   if (st.signedIn) return;
-  const { state } = await invoke("account_google_start");
+  // Flo keeps the verifier; the "website" (mock) binds the code to the challenge Flo sent
+  const { state, challenge } = await invoke("account_google_start");
+  ctx().mock.noteConnect(state, challenge);
   const code = ctx().mock.issueCode(state);
   await invoke("account_exchange", { code, state });
   await waitFor(async () => (await invoke("account_status")).signedIn, { msg: "signed in" });

@@ -211,6 +211,9 @@ export interface PhoneDevice {
   name: string;
   platform: string;
   lastSeen: string;
+  /** paired by scanning the QR on this computer, so it holds the key that lets it approve, reply and
+   *  change settings; decided on this computer (phone_trust.rs), never by the server */
+  canAct?: boolean;
 }
 export interface PushResult {
   stored: boolean;

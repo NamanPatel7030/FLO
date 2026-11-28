@@ -277,11 +277,34 @@ export function parseSnapshot(body: unknown): { state: ComputerState } | { error
 
 // ── phone → computer actions ────────────────────────────────────────────────
 
-export const ACTION_KINDS = ["todo_done", "todo_reopen", "approve", "reject", "setting", "reply", "choose"] as const;
+/** `hello`: a just-paired phone proving it holds the key from the pairing QR (target = the key id). */
+export const ACTION_KINDS = ["todo_done", "todo_reopen", "approve", "reject", "setting", "reply", "choose", "hello"] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 /** `choose`: option labels for each question of the prompt, in order (`id` = the question's id). */
 export type ChooseValue = { id?: string; answers: string[][] };
-export type ActionIn = { kind: ActionKind; target: string; value: boolean | number | string | ChooseValue | null };
+/**
+ * The phone's signature over an action, made with the key it got from the pairing QR on the computer's
+ * screen. This server never sees that key: it only carries the proof to the computer, which checks it
+ * and acts on the signed `body` alone. (So neither a stolen account session nor this server can make
+ * the computer approve something.) See docs/mobile-api.md, "Who may act on the computer".
+ */
+export type ActionProof = { v: 1; kid: string; ts: number; nonce: string; body: string; mac: string };
+export type ActionIn = { kind: ActionKind; target: string; value: boolean | number | string | ChooseValue | null; proof?: ActionProof | null };
+
+export const PROOF_LIMITS = { bodyChars: 40_000 } as const;
+
+/** Shape only (the server can't verify it): absent → null, malformed → error. */
+export function parseProof(p: unknown): ActionProof | null | { error: string } {
+  if (p === undefined || p === null) return null;
+  const bad = { error: "Invalid proof." };
+  if (!isObj(p) || p.v !== 1) return bad;
+  if (typeof p.kid !== "string" || !/^[0-9a-f]{16}$/.test(p.kid)) return bad;
+  if (typeof p.ts !== "number" || !Number.isSafeInteger(p.ts) || p.ts <= 0) return bad;
+  if (typeof p.nonce !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(p.nonce)) return bad;
+  if (typeof p.body !== "string" || !p.body || p.body.length > PROOF_LIMITS.bodyChars) return bad;
+  if (typeof p.mac !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(p.mac)) return bad;
+  return { v: 1, kid: p.kid, ts: p.ts, nonce: p.nonce, body: p.body, mac: p.mac };
+}
 
 /** A typed reply: control characters dropped (newlines and tabs kept), trimmed, at most 4000 characters. */
 function replyText(v: unknown): string | null {
@@ -318,6 +341,13 @@ function chooseValue(v: unknown): ChooseValue | null {
  */
 export function parseAction(body: unknown): ActionIn | { error: string } {
   if (!isObj(body)) return { error: "Expected a JSON object." };
+  const proof = parseProof(body.proof);
+  if (proof && "error" in proof) return proof;
+  const a = parseActionFields(body);
+  return "error" in a || !proof ? a : { ...a, proof };
+}
+
+function parseActionFields(body: Record<string, unknown>): ActionIn | { error: string } {
   const kind = ACTION_KINDS.includes(body.kind as ActionKind) ? (body.kind as ActionKind) : null;
   if (!kind) return { error: `kind must be one of ${ACTION_KINDS.join(", ")}.` };
   const target = id(body.target);

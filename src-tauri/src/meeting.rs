@@ -755,8 +755,18 @@ fn people_names(st: &Shared, note_id: &str) -> Vec<String> {
 }
 
 /// Where a recording meeting's audio is kept until its transcript is final (then deleted).
+/// Owner-only (folder 0700, file 0600: `ClipStore::create`), outside everything that is synced
+/// (sync.rs sends database rows, never files), and never named or quoted in the log.
 fn audio_dir(st: &Shared) -> std::path::PathBuf {
     st.data_dir.join("meeting-audio")
+}
+
+/// Flo is quitting: kept meeting audio never outlives the app. (Dropping the store deletes it when
+/// a meeting ends; a killed or crashed run is cleaned up by `recover_interrupted` at the next start.)
+pub fn forget_audio(st: &Shared) {
+    let dir = audio_dir(st);
+    let _ = crate::meeting_polish::ClipStore::purge(&dir, None);
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// Live names: a call line / preview labelled "Speaker 2" shows the participant the meeting
@@ -1265,7 +1275,7 @@ pub fn recover_interrupted(st: Shared) {
             if active.as_deref() == Some(n.id.as_str()) {
                 continue;
             }
-            log::warn!("meeting: \"{}\" was still recording when Flo closed; recovering {} line(s)", n.title, n.transcript.len());
+            log::warn!("meeting: a meeting was still recording when Flo closed; recovering {} line(s)", n.transcript.len());
             n.live = false;
             let _ = st.db.upsert_note(&n);
             st.emit(ev::NOTES, ());

@@ -479,7 +479,8 @@ pub async fn tick(st: &Shared) -> bool {
             let res = tokio::task::spawn_blocking(move || crate::meeting::start_for_event(st2, &e2, true, part)).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e.to_string())));
             match res {
                 Ok(note) => {
-                    log::info!("autonotes: started \"{}\" (part {part})", ev.title);
+                    // never the event's title in the log
+                    log::info!("autonotes: started notes for a calendar meeting (part {part})");
                     if let Some(m) = MACHINE.lock().as_mut() {
                         m.started(ev.clone(), note.id.clone());
                     }
@@ -490,7 +491,7 @@ pub async fn tick(st: &Shared) -> bool {
                     }
                 }
                 Err(err) => {
-                    log::warn!("autonotes: couldn't start \"{}\": {err}", ev.title);
+                    log::warn!("autonotes: couldn't start notes for a calendar meeting: {err}");
                     if let Some(m) = MACHINE.lock().as_mut() {
                         m.start_failed(&ev.occ);
                     }

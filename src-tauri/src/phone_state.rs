@@ -230,6 +230,10 @@ pub struct PhoneAction {
     pub target: String,
     #[serde(default)]
     pub value: Value,
+    /// the phone's signature, made with the key from the pairing QR (phone_trust.rs); the account
+    /// server only carries it
+    #[serde(default)]
+    pub proof: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,7 +276,20 @@ pub fn plan(a: &PhoneAction) -> Plan {
 
 /// Apply one phone action → (ok, message for the phone).
 pub fn apply(st: &Shared, a: &PhoneAction) -> (bool, String) {
-    match plan(a) {
+    // who may act: only a phone holding a key made when it was paired on this computer. Being
+    // queued under the account is not enough (phone_trust.rs).
+    let a = match crate::phone_trust::authorize(&st.data_dir, a, crate::phone_trust::now_secs()) {
+        Ok(crate::phone_trust::Authorized::Hello) => {
+            log::info!("phone: a paired phone proved its key");
+            return (true, crate::phone_trust::HELLO_OK.into());
+        }
+        Ok(crate::phone_trust::Authorized::Action(a)) => a,
+        Err(why) => {
+            log::warn!("phone action {} refused: not proved to come from a phone paired here", a.id);
+            return (false, why.into());
+        }
+    };
+    match plan(&a) {
         Plan::Reject(why) => (false, why.into()),
         Plan::Todo { id, status } => {
             let Some(t) = st.db.list_todos().unwrap_or_default().into_iter().find(|t| t.id == id) else {
@@ -334,11 +351,21 @@ fn digest(v: &Value) -> u64 {
     h.finish()
 }
 
-/// Publish when the snapshot changes (debounced) or the heartbeat is due. Only while signed in.
+/// The single rule for publishing the snapshot: signed in, Away, and a phone that was paired on
+/// this computer (it holds a key made here). At the computer, or with no such phone, nothing about
+/// to-dos, sessions or approvals leaves it.
+pub fn should_publish(signed_in: bool, away: bool, paired: bool) -> bool {
+    signed_in && away && paired
+}
+
+/// Publish when the snapshot changes (debounced) or the heartbeat is due, only while
+/// `should_publish`; when that stops being true the published snapshot is taken back.
 pub fn spawn(st: Shared) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(6)).await;
         let mut last: Option<(u64, Instant)> = None;
+        // assume something is up there (an older build published all the time): cleared once
+        let mut published = true;
         loop {
             let poked = tokio::select! {
                 _ = wake().notified() => true,
@@ -347,8 +374,15 @@ pub fn spawn(st: Shared) {
             if poked {
                 tokio::time::sleep(DEBOUNCE).await; // a burst of changes → one publish
             }
-            if !(crate::push::has_session(&st) && crate::account::enforced(&st)) {
+            let session = crate::push::has_session(&st) && crate::account::enforced(&st);
+            if !should_publish(session, crate::push::is_away(&st.settings()), crate::phone_trust::has_paired(&st.data_dir)) {
                 last = None;
+                if session && published {
+                    match crate::push::call(&st, "DELETE", "/api/app/state", None).await.and_then(crate::push::ok_or_err) {
+                        Ok(_) => published = false,
+                        Err(e) => log::warn!("phone state: couldn't take the snapshot back: {e}"),
+                    }
+                }
                 continue;
             }
             let snap = build(&st);
@@ -357,7 +391,10 @@ pub fn spawn(st: Shared) {
                 continue;
             }
             match crate::push::call(&st, "POST", "/api/app/state", Some(snap)).await.and_then(crate::push::ok_or_err) {
-                Ok(_) => last = Some((h, Instant::now())),
+                Ok(_) => {
+                    last = Some((h, Instant::now()));
+                    published = true;
+                }
                 Err(e) => {
                     log::warn!("phone state: {e}");
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -378,6 +415,24 @@ mod tests {
 
     fn now() -> chrono::DateTime<chrono::Local> {
         chrono::DateTime::parse_from_rfc3339("2026-11-09T12:00:00+00:00").unwrap().with_timezone(&chrono::Local)
+    }
+
+    #[test]
+    fn the_snapshot_leaves_only_while_away_with_a_phone_paired_here() {
+        assert!(should_publish(true, true, true));
+        assert!(!should_publish(true, false, true), "at the computer: nothing is published");
+        assert!(!should_publish(true, true, false), "no phone holds a key made here");
+        assert!(!should_publish(false, true, true), "signed out");
+    }
+
+    #[test]
+    fn the_account_alone_cannot_approve_or_reply() {
+        // an action queued under the account with no proof from a paired phone never reaches plan()
+        let d = std::env::temp_dir().join(format!("flo-phone-state-{}", uuid::Uuid::new_v4()));
+        for (kind, value) in [("approve", Value::Null), ("reject", Value::Null), ("reply", json!("do it")), ("choose", json!({"answers": [["A"]]})), ("setting", json!(false))] {
+            let a = PhoneAction { id: 1, kind: kind.into(), target: "x".into(), value, proof: None };
+            assert_eq!(crate::phone_trust::authorize(&d, &a, 1_800_000_000), Err(crate::phone_trust::NEEDS_PAIRING), "{kind}");
+        }
     }
 
     #[test]
@@ -460,7 +515,7 @@ mod tests {
 
     #[test]
     fn plans_each_action() {
-        let a = |kind: &str, target: &str, value: Value| PhoneAction { id: 1, kind: kind.into(), target: target.into(), value };
+        let a = |kind: &str, target: &str, value: Value| PhoneAction { id: 1, kind: kind.into(), target: target.into(), value, proof: None };
         assert_eq!(plan(&a("todo_done", "t1", Value::Null)), Plan::Todo { id: "t1".into(), status: "done" });
         assert_eq!(plan(&a("todo_reopen", "t1", Value::Null)), Plan::Todo { id: "t1".into(), status: "open" });
         assert_eq!(plan(&a("approve", "q1", Value::Null)), Plan::Permission { id: "q1".into(), decision: "allow" });

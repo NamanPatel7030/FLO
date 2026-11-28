@@ -30,7 +30,7 @@ function hooks(ctx: Ctx) {
     claim: (name = "Galaxy S25") => {
       if (!state.code || Date.parse(state.code.expiresAt) < Date.now()) return false;
       state.code = null;
-      state.devices.unshift({ id: `d_${Math.random().toString(36).slice(2, 8)}`, name, platform: "android", lastSeen: new Date().toISOString() });
+      state.devices.unshift({ id: `d_${Math.random().toString(36).slice(2, 8)}`, name, platform: "android", lastSeen: new Date().toISOString(), canAct: true });
       return true;
     },
     /** the phone flipped presence (or auto-away fired) */

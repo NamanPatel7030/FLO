@@ -391,16 +391,35 @@ pub fn activate_app(pid: i32) {
     }
 }
 
+/// Where desktop entries live: the user's, the system's (XDG_DATA_DIRS), Flatpak's and Snap's.
+fn application_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs_: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = dirs::data_dir() {
+        dirs_.push(d.join("applications"));
+        dirs_.push(d.join("flatpak/exports/share/applications"));
+    }
+    let system = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    for d in system.split(':').filter(|d| d.starts_with('/')) {
+        dirs_.push(std::path::Path::new(d).join("applications"));
+    }
+    dirs_.push("/var/lib/flatpak/exports/share/applications".into());
+    dirs_.push("/var/lib/snapd/desktop/applications".into());
+    dirs_
+}
+
 pub fn open_app(name: &str) -> Result<()> {
-    // the desktop launcher name first (gtk-launch firefox), then the binary
-    let lower = name.to_lowercase().replace(' ', "-");
-    if have("gtk-launch") && run_ok("gtk-launch", &[lower.as_str()]) {
+    // Only an installed desktop entry is started, by its id. The name (it comes from the AI model
+    // or from speech) is never run as a program and never reaches a shell.
+    let Some((id, file)) = super::desktop_entry_for(name, &application_dirs()) else {
+        return Err(anyhow!("couldn't find an app called “{name}”"));
+    };
+    if have("gtk-launch") && run_ok("gtk-launch", &[id.as_str()]) {
         return Ok(());
     }
-    if Command::new(&lower).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
+    if have("gio") && Command::new("gio").arg("launch").arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
         return Ok(());
     }
-    Err(anyhow!("couldn't find an app called “{name}”"))
+    Err(anyhow!("couldn't open “{name}”"))
 }
 
 pub fn island_geometry() -> IslandGeometry {
@@ -619,11 +638,15 @@ pub fn ocr(rgba: &[u8], w: u32, h: u32) -> Option<String> {
     if !has_native_ocr() {
         return None;
     }
-    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
-    let path = std::env::temp_dir().join(format!("flo-ocr-{}.png", uuid::Uuid::new_v4().simple()));
-    img.save(&path).ok()?;
-    let out = Command::new("tesseract").arg(&path).arg("stdout").stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let _ = std::fs::remove_file(&path);
+    // tesseract reads a file, so the screenshot touches the disk for a moment: in the per-user
+    // runtime folder ($XDG_RUNTIME_DIR, 0700, in memory) or our own 0700 cache folder, never the
+    // shared /tmp; readable by this user only (0600); deleted when `shot` goes out of scope,
+    // on every path out of here.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    let fallback = dirs::cache_dir()?.join("flo-flow");
+    let shot = super::write_private_png(rgba, w, h, runtime.as_deref(), &fallback)?;
+    let out = Command::new("tesseract").arg(&shot.0).arg("stdout").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    drop(shot);
     let out = out.ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !text.is_empty()).then_some(text)
