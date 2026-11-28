@@ -977,6 +977,9 @@ pub struct Processor<T: Transcriber> {
     /// embeddings of your own voice from the mic track
     pub turns: Vec<crate::speaker_names::Turn>,
     pub mic_embs: Vec<Vec<f32>>,
+    /// the audio of every committed line, for the after-meeting pass that hears each turn again
+    /// whole (`meeting_polish::refine`); None = not kept
+    pub keep: Option<crate::meeting_polish::ClipStore>,
 }
 
 impl<T: Transcriber> Processor<T> {
@@ -997,6 +1000,7 @@ impl<T: Transcriber> Processor<T> {
             stats: Stats::default(),
             turns: vec![],
             mic_embs: vec![],
+            keep: None,
         }
     }
 
@@ -1210,6 +1214,10 @@ impl<T: Transcriber> Processor<T> {
                     }
                 }
                 log::info!("meeting: removed {} line at {:.1}s (copy of the other track)", if r.mic { "mic" } else { "call" }, r.t0);
+                // its audio holds the copy: never heard again
+                if let Some(k) = self.keep.as_mut() {
+                    k.forget(r.mic, r.t0);
+                }
                 self.recent.retain(|x| !(x.mic == r.mic && x.t0 == r.t0 && x.text == r.text));
                 out.push(Change::Remove(MeetingSegment { t: r.t0, text: r.text.clone(), speaker: Some(r.speaker.clone()) }));
                 match rest {
@@ -1225,6 +1233,13 @@ impl<T: Transcriber> Processor<T> {
             if c.mic && secs >= 1.5 && self.mic_embs.len() < 30 && !matches!(who, Owner::Call) {
                 if let Some(e) = self.embedder.as_ref().and_then(|e| e.embed(&samples)) {
                     self.mic_embs.push(e);
+                }
+            }
+            // a line cut down to the words that aren't the other track's copy keeps its text:
+            // its audio still holds the copy
+            if !trimmed_new {
+                if let Some(k) = self.keep.as_mut() {
+                    k.push(c.mic, t0, &heard.lang, &samples);
                 }
             }
             let speaker = if c.mic { YOU.to_string() } else { self.call_speaker(t0, secs, samples) };
@@ -1669,6 +1684,37 @@ mod tests {
         let second = p.handle(job(true, 0, you, &call));
         assert!(second.iter().any(|c| matches!(c, Change::Remove(s) if s.text == "I will review the PR tonight")), "{second:?}");
         assert_eq!(adds(&second), vec![("You".into(), "I will review the PR tonight".into())]);
+    }
+
+    /// The after-meeting pass hears turns again from kept audio: every committed line's clip is
+    /// kept, and a line removed as the other track's copy is forgotten (its audio is the copy).
+    #[test]
+    fn processor_keeps_the_audio_of_committed_lines_only() {
+        let dir = std::env::temp_dir().join(format!("flo-meetpipe-keep-{}", std::process::id()));
+        let you = speechy(3.0, 8, 0.2);
+        let call = delayed(&you, 150, 0.5);
+        let mut p = proc(&["I will review the PR tonight", "I will review the PR tonight", "", "Sounds good to me"]);
+        p.keep = crate::meeting_polish::ClipStore::create(&dir, "m");
+        assert!(p.keep.is_some());
+        let mut half = you.clone();
+        half[you.len() / 2..].iter_mut().for_each(|x| *x = 0.0);
+        p.handle(job(false, 0, call.clone(), &half));
+        assert_eq!(p.keep.as_ref().map(|k| k.clips.len()), Some(1));
+        // your line arrives: the played-back copy on the call track is removed, with its audio
+        p.handle(job(true, 0, you.clone(), &call));
+        let kept: Vec<(bool, f64)> = p.keep.as_ref().map(|k| k.clips.iter().map(|c| (c.mic, c.t0)).collect()).unwrap_or_default();
+        assert_eq!(kept, vec![(true, 0.0)]);
+        // a clip that came out empty keeps nothing; the next line is kept with its language
+        let silent = vec![0.0f32; you.len()];
+        p.handle(job(true, 160_000, speechy(3.0, 3, 0.2), &silent));
+        p.handle(job(true, 320_000, speechy(2.0, 4, 0.2), &silent));
+        let k = p.keep.as_ref().unwrap();
+        assert_eq!(k.clips.len(), 2);
+        assert_eq!((k.clips[1].t0, k.clips[1].mic), (20.0, true));
+        assert!((k.clips[1].t1 - 22.0).abs() < 0.01);
+        assert_eq!(k.read(&k.clips[1]).map(|a| a.len()), Some(32_000));
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

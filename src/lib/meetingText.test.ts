@@ -81,6 +81,9 @@ describe("progressLabel", () => {
     expect(progressLabel({ stage: "speakers", left: 0 })).toMatch(/who said what/);
     expect(progressLabel({ stage: "polishing", left: 0 })).toMatch(/transcript/);
     expect(progressLabel({ stage: "notes", left: 0 })).toMatch(/notes/);
+    // after the notes: the transcript is heard again, turn by turn
+    expect(progressLabel({ stage: "refining", left: 12 })).toBe("Improving the transcript… 12 turns left");
+    expect(progressLabel({ stage: "refining", left: 1 })).toBe("Improving the transcript…");
     expect(progressLabel({ stage: "done", left: 0 })).toBe("");
     expect(progressLabel(null)).toBe("");
   });

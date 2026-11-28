@@ -1015,9 +1015,9 @@ export interface NotesDraft {
 /** One step of writing a stopped meeting up. */
 export interface MeetingProgress {
   noteId: string;
-  /** transcribing | speakers | polishing | notes | done */
+  /** transcribing | speakers | polishing | notes | refining | done */
   stage: string;
-  /** clips still to transcribe (stage "transcribing") */
+  /** clips still to transcribe (stage "transcribing"), turns still to hear again ("refining") */
   left: number;
 }
 

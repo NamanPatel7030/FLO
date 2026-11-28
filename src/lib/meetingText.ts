@@ -79,10 +79,14 @@ export function progressLabel(p: Pick<MeetingProgress, "stage" | "left"> | null 
       return "Tidying the transcript…";
     case "notes":
       return "Writing the notes and action items…";
+    // the notes are out; every turn is heard once more, whole, and its lines replaced
+    case "refining":
+      return p.left > 1 ? `Improving the transcript… ${p.left} turns left` : "Improving the transcript…";
     default:
       return "";
   }
 }
 
-/** Steps of writing a meeting up, in order (the progress dots). */
+/** Steps of writing a meeting up, in order (the progress dots). "refining" comes after the
+ *  notes and is shown with the transcript, not as a step of the write-up. */
 export const PROGRESS_STAGES = ["transcribing", "speakers", "polishing", "notes"] as const;

@@ -740,6 +740,14 @@ function stopMockMeeting(): Note | null {
       step("done");
       mockEmit(EV.meeting, { noteId: n.id, summary: n.summary, elapsedSec: n.durationSec, live: false });
       mockEmit(EV.notes, {});
+      // with the notes out, the transcript is heard again turn by turn (a moment here)
+      step("refining", 3);
+      setTimeout(() => mockProgress?.noteId === n.id && mockProgress.stage === "refining" && step("refining", 1), 300);
+      setTimeout(() => {
+        if (mockProgress?.noteId !== n.id || mockProgress.stage !== "refining") return;
+        step("done");
+        mockEmit(EV.notes, {});
+      }, 600);
     }, 900);
   }
   liveNote = null;

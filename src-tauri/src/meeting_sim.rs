@@ -71,13 +71,16 @@ pub struct SimOpts {
     pub lang: Option<String>,
     /// the sentence policy of both tracks (None = the live one, per track)
     pub seg: Option<crate::livetx::SegCfg>,
+    /// also run the after-meeting pass (`meeting_polish::refine`) and report its transcript
+    pub refine: bool,
 }
 
 impl Default for SimOpts {
     fn default() -> Self {
         // FLO_SIM_SEG=legacy: the policy before (0.7 s pause, 8 s cap), for before/after runs
         let legacy = std::env::var("FLO_SIM_SEG").is_ok_and(|v| v == "legacy");
-        Self { drain_slices: 1, lang: None, seg: legacy.then(crate::livetx::SegCfg::default) }
+        // FLO_SIM_REFINE=1: the after-meeting pass too (every turn heard again as one piece)
+        Self { drain_slices: 1, lang: None, seg: legacy.then(crate::livetx::SegCfg::default), refine: std::env::var_os("FLO_SIM_REFINE").is_some() }
     }
 }
 
@@ -95,6 +98,13 @@ pub struct SimOut {
     pub drain_secs: f64,
     /// mean length of the clips sent to speech-to-text
     pub clip_secs: f64,
+    /// the transcript after the after-meeting pass, before paragraphs (`SimOpts::refine`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refined: Option<Vec<MeetingSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refine: Option<crate::meeting_polish::RefineReport>,
+    /// wall seconds the pass took
+    pub refine_secs: f64,
 }
 
 /// Run both tracks through the meeting pipeline, as the live loop does (same order, same code).
@@ -109,6 +119,9 @@ pub fn simulate<T: Transcriber>(stt: T, embedder: Option<Arc<Embedder>>, mic: &[
     // virtual clock: when the transcription worker is free again (seconds of meeting time)
     let mut free_at = 0.0f64;
     p.embedder = embedder.clone();
+    if o.refine {
+        p.keep = crate::meeting_polish::ClipStore::create(&std::env::temp_dir().join(format!("flo-meetsim-audio-{}", std::process::id())), "sim");
+    }
     // FLO_SIM_HINDI=devanagari|english|hinglish (default: Hinglish, as in the app)
     p.hindi = stt::HindiScript::from_setting(&std::env::var("FLO_SIM_HINDI").unwrap_or_default());
     let mut transcript: Vec<MeetingSegment> = vec![];
@@ -169,7 +182,17 @@ pub fn simulate<T: Transcriber>(stt: T, embedder: Option<Arc<Embedder>>, mic: &[
     let ends: Vec<(f64, f64)> = p.turns.iter().map(|t| (t.t0, t.t1)).collect();
     let paragraphs = crate::meeting_polish::paragraphs(&transcript, &ends).len();
     let clip_secs = p.stats.audio_secs / p.stats.stt_calls.max(1) as f64;
-    SimOut { transcript, stats: p.stats.clone(), wall_secs: t.elapsed().as_secs_f64(), audio_secs: ended, removed, paragraphs, drain_secs: (free_at - ended).max(0.0), clip_secs }
+    let wall_secs = t.elapsed().as_secs_f64();
+    // the after-meeting pass, exactly as `meeting::refine_in_background` runs it
+    let (mut refined, mut refine, mut refine_secs) = (None, None, 0.0);
+    if let Some(store) = p.keep.take() {
+        let t1 = std::time::Instant::now();
+        let hindi = p.hindi;
+        let (out, _, report) = crate::meeting_polish::refine(&mut p.stt, &store, &transcript, o.lang.as_deref(), hindi, crate::meeting_polish::refine_budget(ended), |_, _| true);
+        refine_secs = t1.elapsed().as_secs_f64();
+        (refined, refine) = (Some(out), Some(report));
+    }
+    SimOut { transcript, stats: p.stats.clone(), wall_secs, audio_secs: ended, removed, paragraphs, drain_secs: (free_at - ended).max(0.0), clip_secs, refined, refine, refine_secs }
 }
 
 fn read_wav(path: &str) -> anyhow::Result<Vec<f32>> {
@@ -285,13 +308,35 @@ impl Clips {
             return c.clone();
         }
         let name = format!("c{}", self.cache.len());
-        let a = crate::selftest::tts_voice_to_16k(text, Some(voice), &self.dir, &name).map(|a| audio::trim_silence(&a)).unwrap_or_default();
-        for ext in ["aiff", "wav"] {
-            let _ = std::fs::remove_file(self.dir.join(format!("{name}.{ext}")));
-        }
+        let render = || {
+            let a = crate::selftest::tts_voice_to_16k(text, Some(voice), &self.dir, &name).map(|a| audio::trim_silence(&a)).unwrap_or_default();
+            for ext in ["aiff", "wav"] {
+                let _ = std::fs::remove_file(self.dir.join(format!("{name}.{ext}")));
+            }
+            a
+        };
+        // macOS's neural voices (Aman) don't say a sentence the same way every time, and while
+        // the speech model keeps the GPU busy a rendering now and then comes out garbled (seen:
+        // "Nahi, budget abhi final…" as "Popi a pooraami budget…", 0.9 s longer). That is the
+        // test's voice failing, not the transcript: take the rendering that comes out twice.
+        let a = pick_rendering((0..5).map(|_| render()));
         self.cache.insert(key, a.clone());
         a
     }
+}
+
+/// The first rendering of a sentence that comes out the same length twice (the usual one); when
+/// no two agree, the shortest (a garbled rendering is longer: it has extra syllables). Stops
+/// asking as soon as two agree, so a steady voice is rendered twice.
+pub fn pick_rendering(mut renders: impl Iterator<Item = Vec<f32>>) -> Vec<f32> {
+    let mut seen: Vec<Vec<f32>> = vec![];
+    for a in renders.by_ref() {
+        if let Some(same) = seen.iter().find(|b| b.len() == a.len() && !a.is_empty()) {
+            return same.clone();
+        }
+        seen.push(a);
+    }
+    seen.into_iter().filter(|a| !a.is_empty()).min_by_key(|a| a.len()).unwrap_or_default()
 }
 
 fn db(g: f32) -> f32 {
@@ -524,6 +569,81 @@ pub fn score_languages(placed: &[Placed], transcript: &[MeetingSegment]) -> Lang
     (ev.hindi_wer, ev.hindi_cer, ev.hindi_wer_roman, ev.hindi_cer_roman) = (hw / n, hc / n, hwr / n, hcr / n);
     ev.english_wer = ew / ev.english_lines.max(1) as f64;
     ev
+}
+
+/// Word error rate of a whole side of the meeting, whatever the line breaks: every word spoken
+/// on that side in order against every word shown on it in order (Hinglish spellings folded,
+/// Devanagari transliterated). Unlike `score_languages` it doesn't depend on which segment a
+/// sentence landed in, so transcripts cut differently (live clips, re-heard turns) compare fairly.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackWer {
+    pub words: usize,
+    pub errors: usize,
+    pub wer: f64,
+    /// the same split by the language of the spoken word (insertions go to the word before)
+    pub english_words: usize,
+    pub english_wer: f64,
+    pub hindi_words: usize,
+    pub hindi_wer: f64,
+}
+
+pub fn track_wer(placed: &[Placed], transcript: &[MeetingSegment]) -> TrackWer {
+    use crate::hinglish;
+    let (mut errs, mut words) = ([0usize; 2], [0usize; 2]);
+    for you in [true, false] {
+        let mut lines: Vec<&Placed> = placed.iter().filter(|p| p.line.you == you).collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        // (word, spoken in Hindi)
+        let reference: Vec<(String, bool)> = lines.iter().flat_map(|p| hinglish::norm_words(p.line.expected()).into_iter().map(|w| (w, p.line.hindi))).collect();
+        let hyp: Vec<String> = transcript.iter().filter(|s| (s.speaker.as_deref() == Some(YOU)) == you).flat_map(|s| hinglish::norm_words(&hinglish::to_roman(&s.text))).collect();
+        let (n, m) = (reference.len(), hyp.len());
+        for (_, hi) in &reference {
+            words[*hi as usize] += 1;
+        }
+        // edit distance with a backtrace, to say which spoken word each error belongs to
+        let mut d = vec![0u32; (n + 1) * (m + 1)];
+        let at = |i: usize, j: usize| i * (m + 1) + j;
+        for i in 0..=n {
+            d[at(i, 0)] = i as u32;
+        }
+        for j in 0..=m {
+            d[at(0, j)] = j as u32;
+        }
+        for i in 1..=n {
+            for j in 1..=m {
+                let sub = d[at(i - 1, j - 1)] + u32::from(reference[i - 1].0 != hyp[j - 1]);
+                d[at(i, j)] = sub.min(d[at(i - 1, j)] + 1).min(d[at(i, j - 1)] + 1);
+            }
+        }
+        let (mut i, mut j) = (n, m);
+        while i > 0 || j > 0 {
+            let lang = |i: usize| reference.get(i.saturating_sub(1)).map(|r| r.1 as usize).unwrap_or(0);
+            if i > 0 && j > 0 && d[at(i, j)] == d[at(i - 1, j - 1)] + u32::from(reference[i - 1].0 != hyp[j - 1]) {
+                if reference[i - 1].0 != hyp[j - 1] {
+                    errs[lang(i)] += 1;
+                }
+                i -= 1;
+                j -= 1;
+            } else if i > 0 && d[at(i, j)] == d[at(i - 1, j)] + 1 {
+                errs[lang(i)] += 1;
+                i -= 1;
+            } else {
+                errs[lang(i.max(1))] += 1;
+                j -= 1;
+            }
+        }
+    }
+    let rate = |e: usize, w: usize| if w == 0 { 0.0 } else { e as f64 / w as f64 };
+    TrackWer {
+        words: words[0] + words[1],
+        errors: errs[0] + errs[1],
+        wer: rate(errs[0] + errs[1], words[0] + words[1]),
+        english_words: words[0],
+        english_wer: rate(errs[0], words[0]),
+        hindi_words: words[1],
+        hindi_wer: rate(errs[1], words[1]),
+    }
 }
 
 /// Score a transcript against the lines that were spoken.
@@ -969,8 +1089,19 @@ mod harness {
         let lang = score_languages(&placed, &r.transcript);
         let lines_out: Vec<String> = r.transcript.iter().take(40).map(|s| format!("[{:6.1}] {}: {}", s.t, s.speaker.clone().unwrap_or_default(), s.text)).collect();
         let ms_per_clip = r.stats.stt_ms as f64 / r.stats.stt_calls.max(1) as f64;
-        let v = json!({ "name": name, "eval": ev, "lang": lang, "stats": r.stats, "removed": r.removed, "wallSecs": r.wall_secs, "audioSecs": r.audio_secs,
+        let mut v = json!({ "name": name, "eval": ev, "lang": lang, "stats": r.stats, "removed": r.removed, "wallSecs": r.wall_secs, "audioSecs": r.audio_secs,
             "rtf": r.wall_secs / r.audio_secs.max(1.0), "msPerClip": ms_per_clip, "clipSecs": r.clip_secs, "paragraphs": r.paragraphs, "drainSecs": r.drain_secs, "transcript": lines_out });
+        let live_wer = track_wer(&placed, &r.transcript);
+        v["trackWer"] = json!(live_wer);
+        eprintln!("   whole-track WER {:.3} ({} errors / {} words; English {:.3}, Hindi {:.3})", live_wer.wer, live_wer.errors, live_wer.words, live_wer.english_wer, live_wer.hindi_wer);
+        if let (Some(t2), Some(rep)) = (&r.refined, &r.refine) {
+            let (ev2, wer2) = (evaluate(&placed, t2), track_wer(&placed, t2));
+            let lines2: Vec<String> = t2.iter().take(40).map(|s| format!("[{:6.1}] {}: {}", s.t, s.speaker.clone().unwrap_or_default(), s.text)).collect();
+            v["refine"] = json!({ "report": rep, "secs": r.refine_secs, "eval": ev2, "trackWer": wer2, "lang": score_languages(&placed, t2), "transcript": lines2 });
+            eprintln!("   after-meeting pass: {} of {} turns heard again in {:.1}s ({} replaced, {} kept live{}), {} → {} lines | found {}/{} dups {} wrong_side {} | whole-track WER {:.3} → {:.3} (English {:.3} → {:.3}, Hindi {:.3} → {:.3})",
+                rep.heard, rep.groups, r.refine_secs, rep.replaced, rep.kept_live, rep.stopped.as_deref().map(|w| format!(", stopped: {w}")).unwrap_or_default(), rep.lines_before, rep.lines_after,
+                ev2.found, ev2.lines, ev2.duplicates, ev2.wrong_side, live_wer.wer, wer2.wer, live_wer.english_wer, wer2.english_wer, live_wer.hindi_wer, wer2.hindi_wer);
+        }
         eprintln!("{name}: found {}/{} you_lost {} wrong_side {} dups {} extras {} purity {:.2} ts_max {:.2}s wall {:.1}s stt {:.0} ms/clip (max {}) en_wer {:.3}",
             ev.found, ev.lines, ev.you_lost, ev.wrong_side, ev.duplicates, ev.extras, ev.label_purity, ev.ts_err_max, r.wall_secs, ms_per_clip, r.stats.stt_max_ms, lang.english_wer);
         eprintln!("   clips {} of {:.1}s on average | lag avg {:.1}s max {:.1}s | {:.1}s still queued at the end | {} lines → {} paragraphs | speakers {:.2} ({} labels / {} voices)",
@@ -983,6 +1114,29 @@ mod harness {
             }
         }
         (v, ev, r)
+    }
+
+    /// The after-meeting pass may only make a transcript better: every line still there, on the
+    /// right side, nothing doubled, and no more word errors than the live transcript had.
+    fn refine_failures(name: &str, v: &serde_json::Value, live: &Eval) -> Vec<String> {
+        let r = &v["refine"];
+        if r.is_null() {
+            return vec![];
+        }
+        let n = |k: &str| r["eval"][k].as_u64().unwrap_or(0) as usize;
+        let (before, after) = (v["trackWer"]["errors"].as_u64().unwrap_or(0), r["trackWer"]["errors"].as_u64().unwrap_or(0));
+        let mut out = vec![];
+        let mut check = |ok: bool, what: String| {
+            if !ok {
+                out.push(format!("{name}: after-meeting pass: {what}"));
+            }
+        };
+        check(n("found") >= live.found, format!("{} of {} lines found, {} before it", n("found"), live.lines, live.found));
+        check(n("wrongSide") <= live.wrong_side && n("youLost") <= live.you_lost, "lines moved to the wrong side".into());
+        check(n("duplicates") <= live.duplicates, format!("{} duplicate lines", n("duplicates")));
+        // one word of slack: a re-heard turn may spell a number or a name differently
+        check(after <= before + 1, format!("{after} word errors, {before} before it"));
+        out
     }
 
     fn report_path() -> String {
@@ -1014,11 +1168,13 @@ mod harness {
         let tmp = std::env::temp_dir().join(format!("flo-meetsim-{}", std::process::id()));
         let mut clips = Clips::new(&tmp);
         let mut eng = warm_engine(&mut clips);
+        // FLO_SIM_ONLY=a,b: only the scenarios whose name contains one of these (in the usual order)
         let only = std::env::var("FLO_SIM_ONLY").ok();
+        let wanted = |name: &str| only.as_deref().is_none_or(|o| o.split(',').any(|part| !part.is_empty() && name.contains(part)));
         let mut rows = vec![];
         let mut failures = vec![];
         for c in cases() {
-            if only.as_deref().is_some_and(|o| !c.name.contains(o)) {
+            if !wanted(c.name) {
                 continue;
             }
             let (v, ev, r) = run_case(c.name, &c.lines, &c.mix, &c.opts, c.tail, &mut clips, &mut eng);
@@ -1052,10 +1208,11 @@ mod harness {
                     check(ev.label_purity >= 0.8 && ev.speaker_accuracy >= 0.66, &format!("speakers mixed up (purity {:.2}, attribution {:.2}, {} labels for {voices} voices)", ev.label_purity, ev.speaker_accuracy, ev.speaker_labels));
                 }
             }
+            failures.extend(refine_failures(c.name, &v, &ev));
             rows.push(v);
             let _ = std::fs::write(report_path(), serde_json::to_string_pretty(&json!({ "scenarios": rows, "failures": failures })).unwrap_or_default());
         }
-        if only.as_deref().is_none_or(|o| "realistic_talk".contains(o)) {
+        if only.is_none() || wanted("realistic_talk") {
             let mins: f64 = std::env::var("FLO_SIM_REAL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
             let lines = realistic_lines(mins * 60.0, &mut clips);
             let (v, ev, r) = run_case("realistic_talk", &lines, &Mix { echo: Some((-20.0, 45)), noise: 0.002, ..Default::default() }, &SimOpts::default(), 3.0, &mut clips, &mut eng);
@@ -1064,10 +1221,11 @@ mod harness {
             if ratio < 0.95 || ev.you_lost as f64 > ev.you_lines as f64 * 0.05 || ev.duplicates > 2 || ev.wrong_side > 0 || r.wall_secs > r.audio_secs {
                 failures.push(format!("realistic_talk: found {:.3}, you_lost {}, dups {}, wrong side {}, wall {:.0}s for {:.0}s audio: {:?}", ratio, ev.you_lost, ev.duplicates, ev.wrong_side, r.wall_secs, r.audio_secs, ev.missing.iter().take(8).collect::<Vec<_>>()));
             }
+            failures.extend(refine_failures("realistic_talk", &v, &ev));
             rows.push(v);
             let _ = std::fs::write(report_path(), serde_json::to_string_pretty(&json!({ "scenarios": rows, "failures": failures })).unwrap_or_default());
         }
-        if only.as_deref().is_none_or(|o| "long_20min".contains(o)) {
+        if only.is_none() || wanted("long_20min") {
             let mins: f64 = std::env::var("FLO_SIM_LONG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(20.0);
             let lines = long_lines(mins * 60.0, &mut clips);
             if std::env::var_os("FLO_SIM_DEBUG").is_some() {
@@ -1081,10 +1239,12 @@ mod harness {
             let rss1 = rss_mb();
             v["rssMbBefore"] = json!(rss0);
             v["rssMbAfter"] = json!(rss1);
+            eprintln!("   memory: {rss0:.0} MB before, {rss1:.0} MB after ({:.0} min of meeting, after-meeting pass included)", r.audio_secs / 60.0);
             let ratio = ev.found as f64 / ev.lines as f64;
             if ratio < 0.97 || ev.you_lost as f64 > ev.you_lines as f64 * 0.03 || ev.duplicates > 2 || ev.order_inversions > 0 || r.wall_secs > r.audio_secs {
                 failures.push(format!("long_20min: found {:.3}, you_lost {}, dups {}, inversions {}, wall {:.0}s for {:.0}s audio", ratio, ev.you_lost, ev.duplicates, ev.order_inversions, r.wall_secs, r.audio_secs));
             }
+            failures.extend(refine_failures("long_20min", &v, &ev));
             rows.push(v);
         }
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1147,6 +1307,43 @@ mod tests {
         assert!(l.hindi_wer_roman < l.hindi_wer, "{l:?}");
         // a Devanagari line still counts as found (its script is judged here, not in `evaluate`)
         assert_eq!(evaluate(&placed, &tr).found, 3);
+    }
+
+    #[test]
+    fn whole_track_wer_ignores_line_breaks_and_splits_errors_by_language() {
+        let lines = [you("Send the deck by Friday evening.", 0.0), them_hi("मैं कल भेज दूंगा", "main kal bhej dunga", 1.0), you("Thanks a lot.", 1.0)];
+        let placed: Vec<Placed> = lines.iter().enumerate().map(|(i, l)| Placed { line: l.clone(), start: i as f64 * 5.0, end: i as f64 * 5.0 + 3.0 }).collect();
+        let seg = |t: f64, who: &str, text: &str| MeetingSegment { t, text: text.into(), speaker: Some(who.into()) };
+        // the same words in one segment or three: no errors either way
+        let one = vec![seg(0.0, YOU, "Send the deck by Friday evening. Thanks a lot."), seg(5.0, "Speaker 1", "Main kal bhej doonga.")];
+        let three = vec![seg(0.0, YOU, "Send the deck"), seg(1.5, YOU, "by Friday evening."), seg(5.0, "Speaker 1", "मैं कल भेज दूंगा"), seg(10.0, YOU, "Thanks a lot.")];
+        for t in [&one, &three] {
+            let w = track_wer(&placed, t);
+            assert_eq!((w.words, w.errors, w.english_words, w.hindi_words), (13, 0, 9, 4), "{w:?}");
+        }
+        // one English word wrong, one Hindi word missing, one extra word after the Hindi line
+        let bad = vec![seg(0.0, YOU, "Send the desk by Friday evening. Thanks a lot."), seg(5.0, "Speaker 1", "Main kal dunga okay")];
+        let w = track_wer(&placed, &bad);
+        assert_eq!(w.errors, 3, "{w:?}");
+        assert!((w.english_wer - 1.0 / 9.0).abs() < 1e-9 && (w.hindi_wer - 2.0 / 4.0).abs() < 1e-9, "{w:?}");
+        // a side with nothing shown: every word is an error
+        assert_eq!(track_wer(&placed, &[]).errors, 13);
+    }
+
+    #[test]
+    fn a_garbled_voice_rendering_is_not_the_one_the_meeting_is_spoken_with() {
+        let (good, bad) = (vec![0.1f32; 400], vec![0.2f32; 520]);
+        // garbled first, then the usual one twice: the usual one, and nothing more is rendered
+        let mut asked = 0;
+        let got = pick_rendering([bad.clone(), good.clone(), good.clone(), bad.clone()].into_iter().inspect(|_| asked += 1));
+        assert_eq!((got.len(), asked), (400, 3));
+        // a steady voice is rendered twice
+        let mut asked = 0;
+        assert_eq!(pick_rendering(std::iter::repeat_n(good.clone(), 5).inspect(|_| asked += 1)).len(), 400);
+        assert_eq!(asked, 2);
+        // never the same twice: the shortest; a voice that isn't installed gives nothing
+        assert_eq!(pick_rendering([vec![0.0; 500], vec![0.0; 430], vec![0.0; 470]].into_iter()).len(), 430);
+        assert!(pick_rendering([vec![], vec![]].into_iter()).is_empty());
     }
 
     #[test]

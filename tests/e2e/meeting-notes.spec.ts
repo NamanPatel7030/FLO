@@ -20,6 +20,8 @@ test("after Stop the note says what Flo is doing, step by step, then shows the n
   const note = await invoke(page, "start_meeting", { title: "Launch review" });
   await page.goto(`/#/notes/${note.id}`);
   await emit(page, "flo://meeting", { noteId: note.id, segment: { t: 1, text: "I'll write the release notes.", speaker: "You" }, partial: "", elapsedSec: 3, live: true });
+  // a few seconds of talk: the note has a line or two (and no running summary yet)
+  await page.clock.runFor(6000);
   await page.getByRole("button", { name: /stop & summarize/i }).click();
   const progress = page.getByTestId("meeting-progress");
   await expect(progress).toHaveText("Transcribing the last 2 clips…");
@@ -38,7 +40,37 @@ test("after Stop the note says what Flo is doing, step by step, then shows the n
   await expect(progress).toHaveCount(0);
   await expect(page.getByTestId("summary-writing")).toHaveCount(0);
   await expect(page.getByText("Short meeting, no major decisions captured.")).toBeVisible();
+  // the notes are out; the transcript is still being improved, and says so next to the transcript
+  const improving = page.getByTestId("transcript-improving");
+  await expect(improving).toHaveText("Improving the transcript… 3 turns left");
+  expect((await invoke(page, "meeting_progress", { noteId: note.id }))?.stage).toBe("refining");
+  await page.clock.runFor(350);
+  await expect(improving).toHaveText("Improving the transcript…");
+  await expect(page.getByText("Short meeting, no major decisions captured.")).toBeVisible();
+  await page.clock.runFor(350);
+  await expect(improving).toHaveCount(0);
+  await expect(page.getByTestId("transcript-row").first()).toBeVisible();
   expect(await invoke(page, "meeting_progress", { noteId: note.id })).toBeNull();
+});
+
+test("improving the transcript never hides the notes or shows a writing placeholder", async ({ page }) => {
+  await page.goto("/#/notes/n1");
+  await mock(page);
+  await expect(async () => {
+    await emit(page, "flo://meeting-progress", { noteId: "n1", stage: "refining", left: 5 });
+    await expect(page.getByTestId("transcript-improving")).toHaveText("Improving the transcript… 5 turns left", { timeout: 1000 });
+  }).toPass();
+  // not a step of the write-up: no progress dots over the notes, no skeleton, the notes readable
+  await expect(page.getByTestId("meeting-progress")).toHaveCount(0);
+  await expect(page.getByTestId("summary-writing")).toHaveCount(0);
+  await expect(page.getByText(/Team agreed to move the Apollo dashboard/)).toBeVisible();
+  // the transcript stays usable meanwhile (search, rows)
+  await page.getByTestId("transcript-search").fill("contrast");
+  await expect(page.getByTestId("transcript-row")).toHaveCount(1);
+  await page.getByTestId("transcript-search").press("Escape");
+  await emit(page, "flo://meeting-progress", { noteId: "n1", stage: "done", left: 0 });
+  await expect(page.getByTestId("transcript-improving")).toHaveCount(0);
+  await expect(page.getByTestId("transcript-row")).toHaveCount(7);
 });
 
 test("a note with a rolling summary keeps it on screen while the detailed notes are written", async ({ page }) => {

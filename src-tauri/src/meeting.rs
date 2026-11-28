@@ -28,8 +28,15 @@ use std::time::{Duration, Instant};
 const SUMMARY_EVERY_SECS: u64 = 120;
 /// final pass sends the whole transcript only below this size; above it, summary + tail
 const FULL_TRANSCRIPT_MAX_CHARS: usize = 12_000;
-/// with a cloud model (large context) the final pass reads the whole transcript up to this size
-const FULL_TRANSCRIPT_MAX_CHARS_CLOUD: usize = 48_000;
+/// with a cloud model (large context) the final pass reads the whole transcript up to this size:
+/// about an hour and a half of talk (~30k tokens), so the detailed notes of a long meeting come
+/// from what was said, not from the short running summary. A model that can't take that much
+/// gets the running summary and the last part instead (`summarize`).
+const FULL_TRANSCRIPT_MAX_CHARS_CLOUD: usize = 120_000;
+/// transcript sent with a question about a meeting (cloud model)
+const ASK_MAX_CHARS_CLOUD: usize = 48_000;
+/// room for the detailed notes of a long meeting (a reply cut off mid-JSON loses its ending)
+const NOTES_MAX_TOKENS: u32 = 4000;
 pub const YOU: &str = "You";
 pub const OTHERS: &str = "Others";
 pub const CAPTURE_DUAL: &str = "mic+call";
@@ -45,9 +52,9 @@ pub const EV_PROGRESS: &str = "flo://meeting-progress";
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub note_id: String,
-    /// transcribing | speakers | polishing | notes | done
+    /// transcribing | speakers | polishing | notes | refining | done
     pub stage: String,
-    /// clips still to transcribe (stage "transcribing")
+    /// clips still to transcribe (stage "transcribing"), turns still to hear again ("refining")
     pub left: usize,
 }
 
@@ -441,6 +448,8 @@ struct WorkerDone {
     stats: meetpipe::Stats,
     turns: Vec<crate::speaker_names::Turn>,
     mic_embs: Vec<Vec<f32>>,
+    /// the audio of the committed lines, for the after-meeting pass
+    keep: Option<crate::meeting_polish::ClipStore>,
 }
 
 type LiveNamesRef = Arc<parking_lot::Mutex<crate::speaker_names::LiveNames>>;
@@ -530,6 +539,7 @@ async fn run_loop(st: Shared, note_id: String, recorder: Recorder, tap: Option<S
         tauri::async_runtime::spawn(crate::meet_screen::run(live_names.clone(), started, stop.clone(), call_speaking.clone(), settings.attention_denylist.clone()));
     }
     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+    let fixed_lang = lang.clone();
     if let Err(e) = spawn_worker(st.clone(), note_id.clone(), dual, lang, rx, inflight.clone(), committed.clone(), stop.clone(), started, live_names.clone()) {
         log::error!("meeting worker didn't start: {e}");
     }
@@ -603,7 +613,8 @@ async fn run_loop(st: Shared, note_id: String, recorder: Recorder, tap: Option<S
             } else {
                 None
             };
-            let done = done.unwrap_or_default();
+            let mut done = done.unwrap_or_default();
+            let keep = done.keep.take();
             log::info!("meeting: finished after {elapsed:.0}s: {}", serde_json::to_string(&done.stats).unwrap_or_default());
             let drained = stopped_at.elapsed();
             hinglish_model_hint(&st, done.stats.hindi_lines);
@@ -617,6 +628,8 @@ async fn run_loop(st: Shared, note_id: String, recorder: Recorder, tap: Option<S
             } else {
                 learn_self_voice(&st, &done.mic_embs);
             }
+            // the lines as heard live, clip by clip (the after-meeting pass starts from these)
+            let live_lines = keep.as_ref().and_then(|_| st.db.get_note(&note_id).ok().flatten()).map(|n| n.transcript).unwrap_or_default();
             stop_step(&st, &note_id, "polishing", 0);
             polish_transcript(&st, &note_id, &ends, &screen);
             let upto = match (summarized_before, st.db.get_note(&note_id).ok().flatten()) {
@@ -635,6 +648,10 @@ async fn run_loop(st: Shared, note_id: String, recorder: Recorder, tap: Option<S
                 (before_notes - drained).as_secs_f64(),
                 (stopped_at.elapsed() - before_notes).as_secs_f64()
             );
+            // the notes are out; now the transcript is made final in the background
+            if let Some(store) = keep {
+                refine_in_background(st.clone(), note_id.clone(), store, live_lines, ends, screen, fixed_lang.clone(), elapsed);
+            }
             break;
         }
         let n = committed.load(Ordering::SeqCst);
@@ -669,17 +686,13 @@ fn spawn_worker(
     live_names: LiveNamesRef,
 ) -> std::io::Result<()> {
     std::thread::Builder::new().name("flo-meeting-stt".into()).spawn(move || {
-        let names = {
-            let meta = load_meta(&st, &note_id).unwrap_or_default();
-            let mut n = meta.attendees.clone();
-            let me = user_display_name(&st.settings(), &meta);
-            if !me.is_empty() {
-                n.push(me);
-            }
-            n
-        };
-        let mut p = Processor::new(AppStt { st: st.clone(), names }, dual, load_voices(&st), lang);
+        let mut p = Processor::new(AppStt { st: st.clone(), names: people_names(&st, &note_id) }, dual, load_voices(&st), lang);
         p.hindi = stt::HindiScript::from_setting(&st.settings().meeting_hindi);
+        // on-device speech only: every turn is heard again, whole, after the meeting (a cloud
+        // engine would bill the meeting twice)
+        if st.settings().stt_provider == "local" {
+            p.keep = crate::meeting_polish::ClipStore::create(&audio_dir(&st), &note_id);
+        }
         let mut next_embedder_try = Instant::now();
         let mut last_error_toast: Option<Instant> = None;
         while let Ok(msg) = rx.recv() {
@@ -720,6 +733,7 @@ fn spawn_worker(
                         stats: p.stats.clone(),
                         turns: std::mem::take(&mut p.turns),
                         mic_embs: std::mem::take(&mut p.mic_embs),
+                        keep: p.keep.take(),
                     });
                     break;
                 }
@@ -727,6 +741,22 @@ fn spawn_worker(
         }
     })?;
     Ok(())
+}
+
+/// The people in a meeting (invite guests, then the user), for the speech model's prompt.
+fn people_names(st: &Shared, note_id: &str) -> Vec<String> {
+    let meta = load_meta(st, note_id).unwrap_or_default();
+    let mut n = meta.attendees.clone();
+    let me = user_display_name(&st.settings(), &meta);
+    if !me.is_empty() {
+        n.push(me);
+    }
+    n
+}
+
+/// Where a recording meeting's audio is kept until its transcript is final (then deleted).
+fn audio_dir(st: &Shared) -> std::path::PathBuf {
+    st.data_dir.join("meeting-audio")
 }
 
 /// Live names: a call line / preview labelled "Speaker 2" shows the participant the meeting
@@ -1085,9 +1115,7 @@ fn polish_transcript(st: &Shared, note_id: &str, ends: &[(f64, f64)], screen: &[
         return;
     }
     let started = Instant::now();
-    let meta = load_meta(st, note_id).unwrap_or_default();
-    let dictionary: Vec<String> = st.db.list_dictionary_recent().unwrap_or_default().into_iter().map(|d| d.replacement.unwrap_or(d.word)).collect();
-    let vocab = polish_vocabulary(&meta, &st.settings().user_name, screen, &n.transcript, dictionary);
+    let vocab = note_vocabulary(st, note_id, screen, &n.transcript);
     let (t, report) = crate::meeting_polish::polish(&n.transcript, ends, &vocab);
     log::info!(
         "meeting: transcript polished in {} ms: {} lines → {} paragraphs, {} name/term fix(es), {} Hinglish spelling(s) unified",
@@ -1104,10 +1132,130 @@ fn polish_transcript(st: &Shared, note_id: &str, ends: &[(f64, f64)], screen: &[
     }
 }
 
+/// The names and terms a note's transcript is spelled against, as `polish_transcript` uses them.
+fn note_vocabulary(st: &Shared, note_id: &str, screen: &[crate::speaker_names::ScreenObs], transcript: &[MeetingSegment]) -> crate::meeting_polish::Vocabulary {
+    let meta = load_meta(st, note_id).unwrap_or_default();
+    let dictionary: Vec<String> = st.db.list_dictionary_recent().unwrap_or_default().into_iter().map(|d| d.replacement.unwrap_or(d.word)).collect();
+    polish_vocabulary(&meta, &st.settings().user_name, screen, transcript, dictionary)
+}
+
+/// The transcript after the second hearing: the re-heard lines polished like the live ones were
+/// (terms, spellings, paragraphs), with any speaker the user renamed meanwhile keeping the name.
+/// `written` is the transcript the note had when the pass began, `now` what it has.
+pub fn refined_transcript(
+    refined: &[MeetingSegment],
+    ends: &[(f64, f64)],
+    new_ends: &[(f64, f64)],
+    vocab: &crate::meeting_polish::Vocabulary,
+    written: &[MeetingSegment],
+    now: &[MeetingSegment],
+) -> Vec<MeetingSegment> {
+    // a re-heard turn ends where its last clip ended
+    let mut all: Vec<(f64, f64)> = ends.iter().filter(|e| !new_ends.iter().any(|n| (n.0 - e.0).abs() < 1e-6)).copied().collect();
+    all.extend_from_slice(new_ends);
+    let (mut t, _) = crate::meeting_polish::polish(refined, &all, vocab);
+    crate::meeting_polish::carry_renames(written, now, &mut t);
+    t
+}
+
+/// Progress of the after-meeting pass, shown on the note only (the notch is free again). Never
+/// written over another meeting's step.
+fn refine_progress(st: &Shared, note_id: &str, left: Option<usize>) {
+    let p = Progress { note_id: note_id.to_string(), stage: if left.is_some() { "refining" } else { "done" }.to_string(), left: left.unwrap_or(0) };
+    {
+        let mut g = PROGRESS.lock();
+        if g.as_ref().is_some_and(|cur| cur.note_id != note_id || cur.stage != "refining") {
+            return;
+        }
+        *g = left.map(|_| p.clone());
+    }
+    st.emit(EV_PROGRESS, p);
+}
+
+/// "Live fast, final accurate": with the notes written, every turn that was transcribed in
+/// several clips is heard once more as one piece (`meeting_polish::refine`) and its lines are
+/// replaced. On its own thread, within a time budget; it waits while the user dictates, stops
+/// when a new meeting starts, and the kept audio is deleted when it ends, whatever happens.
+#[allow(clippy::too_many_arguments)]
+fn refine_in_background(
+    st: Shared,
+    note_id: String,
+    store: crate::meeting_polish::ClipStore,
+    live_lines: Vec<MeetingSegment>,
+    ends: Vec<(f64, f64)>,
+    screen: Vec<crate::speaker_names::ScreenObs>,
+    fixed_lang: Option<String>,
+    meeting_secs: f64,
+) {
+    use crate::meeting_polish as mp;
+    let turns = mp::refine_groups(&live_lines, &store.clips).len();
+    let kept_mins = store.kept_secs() / 60.0;
+    if turns == 0 {
+        return; // nothing was said in more than one clip; the audio goes with `store`
+    }
+    let written = st.db.get_note(&note_id).ok().flatten().map(|n| n.transcript).unwrap_or_default();
+    let spawned = std::thread::Builder::new().name("flo-meeting-refine".into()).spawn(move || {
+        let started = Instant::now();
+        let mut stt = AppStt { st: st.clone(), names: people_names(&st, &note_id) };
+        let hindi = stt::HindiScript::from_setting(&st.settings().meeting_hindi);
+        let deadline = Instant::now() + Duration::from_secs(20 * 60);
+        let step = |done: usize, total: usize| {
+            loop {
+                // a new meeting needs the speech engine now; a deleted note needs nothing
+                if st.meeting.lock().is_some() || Instant::now() > deadline || !matches!(st.db.get_note(&note_id), Ok(Some(_))) {
+                    return false;
+                }
+                // dictation goes first: wait until the user is done talking
+                if st.session.lock().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            refine_progress(&st, &note_id, Some(total - done));
+            true
+        };
+        let (refined, new_ends, report) = mp::refine(&mut stt, &store, &live_lines, fixed_lang.as_deref(), hindi, mp::refine_budget(meeting_secs), step);
+        drop(store); // the meeting's audio is deleted here
+        if report.replaced > 0 {
+            if let Ok(Some(mut n)) = st.db.get_note(&note_id) {
+                let vocab = note_vocabulary(&st, &note_id, &screen, &n.transcript);
+                n.transcript = refined_transcript(&refined, &ends, &new_ends, &vocab, &written, &n.transcript);
+                let _ = st.db.upsert_note(&n);
+                if st.settings().vault_auto {
+                    let proj = n.project_id.as_ref().and_then(|pid| st.db.get_project(pid).ok().flatten()).map(|p| p.name);
+                    let _ = crate::vault::record_meeting(&st, &n, proj.as_deref());
+                }
+            }
+        }
+        log::info!(
+            "meeting: transcript improved in {:.1}s ({kept_mins:.1} min of speech was kept on this Mac for it, now deleted): {} of {} turn(s) heard again as one piece ({:.0}s of audio, {:.1}s decoding), {} replaced, {} kept as heard live{}",
+            started.elapsed().as_secs_f64(),
+            report.heard,
+            report.groups,
+            report.audio_secs,
+            report.decode_secs,
+            report.replaced,
+            report.kept_live,
+            report.stopped.as_deref().map(|w| format!("; stopped early ({w})")).unwrap_or_default()
+        );
+        refine_progress(&st, &note_id, None);
+        st.emit(ev::NOTES, ());
+    });
+    if let Err(e) = spawned {
+        log::warn!("meeting: the after-meeting pass didn't start: {e}");
+    }
+}
+
 /// Flo quit or crashed while recording: the lines written so far are in the note (each is saved
 /// as it's transcribed). On the next start the note is closed and written up like any other,
 /// instead of staying "recording" forever with no summary.
 pub fn recover_interrupted(st: Shared) {
+    // audio a killed run left behind (kept only for the after-meeting pass) is deleted first
+    let recording = st.meeting.lock().as_ref().map(|h| h.note_id.clone());
+    let purged = crate::meeting_polish::ClipStore::purge(&audio_dir(&st), recording.as_deref());
+    if purged > 0 {
+        log::info!("meeting: deleted {purged} leftover audio file(s) of a meeting that didn't finish");
+    }
     tauri::async_runtime::spawn(async move {
         // let the app settle (settings, network) before a summary call
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1214,7 +1362,7 @@ pub async fn ask(st: &Shared, note_id: &str, question: &str) -> Result<String> {
         return Err(anyhow!("Add an AI model in Settings → AI to ask about a meeting"));
     }
     let cloud = cfg::is_cloud_llm(&s.llm_provider);
-    let max = if cloud { FULL_TRANSCRIPT_MAX_CHARS_CLOUD } else { FULL_TRANSCRIPT_MAX_CHARS };
+    let max = if cloud { ASK_MAX_CHARS_CLOUD } else { FULL_TRANSCRIPT_MAX_CHARS };
     let meta = load_meta(st, note_id).unwrap_or_default();
     let system = prompts::meeting_ask_system(&user_display_name(&s, &meta));
     let user = prompts::meeting_ask_user(&n.title, &n.summary, &lines_for_question(&n.transcript, &question, max), &question);
@@ -1412,7 +1560,7 @@ async fn summarize_incremental(st: &Shared, note_id: &str, from: usize) -> Optio
     let new_lines = n.transcript[from..].iter().map(seg_line).collect::<Vec<_>>().join("\n");
     let user = prompts::meeting_update_user(&n.summary, &new_lines);
     let meta = load_meta(st, note_id).unwrap_or_default();
-    let (parsed, _) = summarize_with(st, &user, false, 700, &meta, None).await?;
+    let (parsed, _) = summarize_with(st, &user, false, 700, &meta, None, false).await?;
     Some((parsed, n.transcript.len()))
 }
 
@@ -1424,21 +1572,65 @@ async fn summarize(st: &Shared, note_id: &str, summarized_upto: usize) -> Option
         return None;
     }
     let full = transcript_text(&n);
-    // detailed notes want the whole transcript: up to ~an hour with a cloud model
-    let max = if cfg::is_cloud_llm(&st.settings().llm_provider) { FULL_TRANSCRIPT_MAX_CHARS_CLOUD } else { FULL_TRANSCRIPT_MAX_CHARS };
-    let long = full.len() > max && !n.summary.trim().is_empty();
-    let user = if !long {
-        text::truncate_chars(&full, 60_000)
-    } else {
-        // long meeting: the rolling summary covers everything up to `summarized_upto` → send it,
-        // the action items found so far, and every line after it (the newest 12k chars at most)
-        let from = summarized_upto.min(n.transcript.len());
-        let rest = n.transcript[from..].iter().map(seg_line).collect::<Vec<_>>().join("\n");
-        let tail: String = rest.chars().rev().take(FULL_TRANSCRIPT_MAX_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
-        prompts::meeting_final_long_user(&n.summary, &n.action_items, &tail)
-    };
+    // detailed notes want the whole transcript: an hour and a half of it with a cloud model
+    let plan = final_plan(full.len(), cfg::is_cloud_llm(&st.settings().llm_provider), !n.summary.trim().is_empty());
     let meta = load_meta(st, note_id).unwrap_or_default();
-    summarize_with(st, &user, true, 3000, &meta, Some(note_id)).await.map(|(p, raw)| (p, raw, long))
+    if plan != FinalPlan::Rolling {
+        let retry = plan == FinalPlan::WholeThenRolling;
+        let user = text::truncate_chars(&full, FULL_TRANSCRIPT_MAX_CHARS_CLOUD);
+        if let Some((p, raw)) = summarize_with(st, &user, true, NOTES_MAX_TOKENS, &meta, Some(note_id), retry).await {
+            return Some((p, raw, false));
+        }
+        if !retry {
+            return None;
+        }
+        log::warn!("meeting notes: the whole transcript ({} chars) didn't go through; writing from the running summary and the last part", full.len());
+    }
+    // long meeting: the rolling summary covers everything up to `summarized_upto` → send it,
+    // the action items found so far, and every line after it (the newest 12k chars at most)
+    let from = summarized_upto.min(n.transcript.len());
+    let rest = n.transcript[from..].iter().map(seg_line).collect::<Vec<_>>().join("\n");
+    let tail: String = rest.chars().rev().take(FULL_TRANSCRIPT_MAX_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
+    let user = prompts::meeting_final_long_user(&n.summary, &n.action_items, &tail);
+    summarize_with(st, &user, true, NOTES_MAX_TOKENS, &meta, Some(note_id), false).await.map(|(p, raw)| (p, raw, true))
+}
+
+/// How the final notes are written from a transcript of `chars` characters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FinalPlan {
+    /// the whole transcript in one request
+    Whole,
+    /// the whole transcript; if the model refuses that much, the running summary + the last part
+    WholeThenRolling,
+    /// the running summary + the lines after it (too long for the model)
+    Rolling,
+}
+
+pub fn final_plan(chars: usize, cloud: bool, has_rolling_summary: bool) -> FinalPlan {
+    let max = if cloud { FULL_TRANSCRIPT_MAX_CHARS_CLOUD } else { FULL_TRANSCRIPT_MAX_CHARS };
+    match (chars > max, has_rolling_summary) {
+        (true, true) => FinalPlan::Rolling,
+        // more than a small model's share, and there is something to fall back on
+        (false, true) if chars > FULL_TRANSCRIPT_MAX_CHARS => FinalPlan::WholeThenRolling,
+        _ => FinalPlan::Whole,
+    }
+}
+
+/// The notes from a model's reply, also when the reply was cut off mid-JSON (a long meeting ran
+/// into the output limit): what was written of the notes is kept and shown as notes, never as a
+/// block of raw JSON.
+pub fn parse_notes(raw: &str) -> prompts::ParsedSummary {
+    let mut p = prompts::parse_summary(raw);
+    let looks_raw = p.summary.trim_start().starts_with('{') || p.summary.trim_start().starts_with("```");
+    if looks_raw {
+        if let Some(sum) = prompts::partial_json_string(raw, "summary").filter(|x| !x.trim().is_empty()) {
+            p.summary = sum.trim_end().to_string();
+            if p.title.trim().is_empty() {
+                p.title = prompts::partial_json_string(raw, "title").unwrap_or_default();
+            }
+        }
+    }
+    p
 }
 
 /// Action items of a long meeting: the final pass's list plus earlier ones it didn't repeat.
@@ -1510,7 +1702,8 @@ pub fn owners_as_you(items: &[String], user_names: &[String], guests: &[String])
 
 /// Returns the parsed summary and the raw model output (final pass: also carries `speakerNames`).
 /// `draft_for`: the note whose page shows the notes while they are written (final pass).
-async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u32, meta: &MeetingMeta, draft_for: Option<&str>) -> Option<(prompts::ParsedSummary, String)> {
+/// `quiet`: a failure isn't shown to the user (the caller tries another way).
+async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u32, meta: &MeetingMeta, draft_for: Option<&str>, quiet: bool) -> Option<(prompts::ParsedSummary, String)> {
     let s = st.settings();
     let cfgl = LlmConfig::from_settings(&s);
     if !cfgl.is_configured() {
@@ -1560,14 +1753,14 @@ async fn summarize_with(st: &Shared, user: &str, final_pass: bool, max_tokens: u
     };
     match reply {
         Ok(raw) => {
-            let mut p = prompts::parse_summary(&raw);
+            let mut p = parse_notes(&raw);
             p.summary = text::strip_ai_dashes(&p.summary);
             p.action_items = p.action_items.iter().map(|a| text::strip_ai_dashes(a)).collect();
             Some((p, raw))
         }
         Err(e) => {
             log::warn!("meeting summary failed: {e}");
-            if final_pass {
+            if final_pass && !quiet {
                 st.toast("error", format!("Couldn't summarize the meeting: {e}"));
             }
             None
@@ -2066,5 +2259,60 @@ mod tests {
         // the draft event as the note page reads it
         let j = serde_json::to_value(NotesDraft { note_id: s("n1"), summary: s("## TL;DR") }).unwrap();
         assert_eq!(j, serde_json::json!({ "noteId": "n1", "summary": "## TL;DR" }));
+    }
+
+    #[test]
+    fn long_meetings_are_written_from_the_whole_transcript_when_the_model_can_read_it() {
+        // a cloud model reads an hour and a half of talk whole; if it refuses, the running
+        // summary is the way back
+        assert_eq!(final_plan(8_000, true, true), FinalPlan::Whole);
+        assert_eq!(final_plan(60_000, true, true), FinalPlan::WholeThenRolling);
+        assert_eq!(final_plan(60_000, true, false), FinalPlan::Whole);
+        assert_eq!(final_plan(200_000, true, true), FinalPlan::Rolling);
+        // nothing to fall back on: the start of the transcript is better than no notes
+        assert_eq!(final_plan(200_000, true, false), FinalPlan::Whole);
+        // an on-device model keeps its small share
+        assert_eq!(final_plan(8_000, false, true), FinalPlan::Whole);
+        assert_eq!(final_plan(20_000, false, true), FinalPlan::Rolling);
+    }
+
+    #[test]
+    fn notes_cut_off_by_the_output_limit_are_still_shown_as_notes() {
+        let whole = r###"{"title":"Pricing sync","summary":"## TL;DR\nPrice stays.\n## Decisions\n- Keep 40 (You) [00:12]","actionItems":["You: send the deck"]}"###;
+        let p = parse_notes(whole);
+        assert_eq!((p.title.as_str(), p.action_items.len()), ("Pricing sync", 1));
+        assert_eq!(p.summary, "## TL;DR\nPrice stays.\n## Decisions\n- Keep 40 (You) [00:12]");
+        // the reply stopped in the middle of the notes: no closing quote, no action items
+        let cut = &whole[..whole.find("(You)").unwrap()];
+        let p = parse_notes(cut);
+        assert_eq!(p.title, "Pricing sync");
+        assert_eq!(p.summary, "## TL;DR\nPrice stays.\n## Decisions\n- Keep 40");
+        assert!(p.action_items.is_empty());
+        // fenced, and cut off
+        let p = parse_notes(&format!("```json\n{cut}"));
+        assert!(p.summary.starts_with("## TL;DR") && !p.summary.contains('{'), "{}", p.summary);
+        // a model that answered in plain text is shown as it wrote
+        assert_eq!(parse_notes("We agreed to ship on Friday.").summary, "We agreed to ship on Friday.");
+    }
+
+    #[test]
+    fn the_re_heard_transcript_is_polished_again_and_keeps_names_given_meanwhile() {
+        // live: three clips of one turn, then a reply; written as two paragraphs
+        let written = vec![seg(0.0, "Okay so lets start with the pricing review", "Speaker 1"), seg(9.0, "Sure.", "You")];
+        // the user named Speaker 1 while the pass ran
+        let now = vec![seg(0.0, "Okay so lets start with the pricing review", "Rahul"), seg(9.0, "Sure.", "You")];
+        // the pass re-heard the first two clips as one line; the third clip stays as heard live
+        let refined = vec![seg(0.0, "Okay, so let's start with", "Speaker 1"), seg(4.2, "the pricing review with Rahool.", "Speaker 1"), seg(9.0, "Sure.", "You")];
+        let ends = vec![(0.0, 1.0), (1.5, 4.0), (4.2, 6.5), (9.0, 9.6)];
+        let new_ends = vec![(0.0, 4.0)];
+        let vocab = crate::meeting_polish::Vocabulary { names: vec![s("Rahul")], dictionary: vec![] };
+        let t = refined_transcript(&refined, &ends, &new_ends, &vocab, &written, &now);
+        let got: Vec<(f64, &str, &str)> = t.iter().map(|x| (x.t, x.speaker.as_deref().unwrap_or(""), x.text.as_str())).collect();
+        // one paragraph again (the re-heard line ends at 4.0 s, 0.2 s before the next clip),
+        // the name spelled right, and the speaker keeps the name the user gave
+        assert_eq!(got, vec![(0.0, "Rahul", "Okay, so let's start with the pricing review with Rahul."), (9.0, "You", "Sure.")]);
+        // with the first clip's own end (1.0 s) the 3.2 s gap would have split the paragraph
+        let split = refined_transcript(&refined, &ends, &[], &vocab, &written, &now);
+        assert_eq!(split.len(), 3);
     }
 }

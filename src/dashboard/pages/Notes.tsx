@@ -1113,7 +1113,11 @@ function FollowupDraftPanel({ noteId, onToast }: { noteId: string; onToast: (t: 
 function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "success" | "info" | "error"; text: string }) => void }) {
   const { go, refreshNotes } = usePick("go", "refreshNotes");
   const pending = useSummaryPending(note);
-  const progress = useMeetingProgress(note.id);
+  const step = useMeetingProgress(note.id);
+  // with the notes written Flo hears every turn once more: that belongs to the transcript, and
+  // the notes above stay as they are (never a "writing…" placeholder)
+  const refining = step?.stage === "refining" ? step : null;
+  const progress = refining ? null : step;
   // no summary yet and Flo is still on it (stopped here, or stopped by automatic notes)
   const writing = pending || (!!progress && !note.summary);
   const draft = useNotesDraft(note.id, progress?.stage === "notes");
@@ -1277,6 +1281,12 @@ function NoteDetail({ note, onToast }: { note: Note; onToast: (t: { kind: "succe
               <option key={n} value={n} />
             ))}
           </datalist>
+        )}
+        {refining && (
+          <div data-testid="transcript-improving" className="mb-2 flex items-center gap-2 text-[12.5px] text-muted" aria-live="polite">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-400" aria-hidden />
+            <span>{progressLabel(refining)}</span>
+          </div>
         )}
         <div className="mb-3 flex items-center gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--glass)] px-2.5 py-1.5">
