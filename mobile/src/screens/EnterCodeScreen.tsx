@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ApiError } from '../api/client';
-import { DEFAULT_SERVER, isValidCode, normalizeCode, normalizeServerUrl, type PairTarget } from '../lib/pairing';
+import { DEFAULT_SERVER, isValidCode, normalizeCode, normalizeServerUrl, type PairKey, type PairTarget } from '../lib/pairing';
 import { IconButton, PrimaryButton } from '../ui/Buttons';
 import { GlassCard } from '../ui/Glass';
 import { Icon } from '../ui/Icons';
@@ -22,11 +22,14 @@ export function EnterCodeScreen({
   onPair,
   initialServer,
   initialCode,
+  initialKey,
 }: {
   onBack: () => void;
   onPair: (t: PairTarget) => Promise<void>;
   initialServer?: string;
   initialCode?: string;
+  /** the pairing key of a flo-pair:// link that opened this screen (kept only for that exact server + code) */
+  initialKey?: PairKey;
 }) {
   const insets = useSafeAreaInsets();
   const [server, setServer] = useState(initialServer || DEFAULT_SERVER);
@@ -46,7 +49,10 @@ export function EnterCodeScreen({
     setBusy(true);
     setError(null);
     try {
-      await onPair({ server: serverUrl, code: normalizeCode(code) });
+      const target: PairTarget = { server: serverUrl, code: normalizeCode(code) };
+      // a key belongs to one code on one server: typing anything else pairs without it
+      if (initialKey && initialServer && normalizeServerUrl(initialServer) === serverUrl && normalizeCode(initialCode ?? '') === target.code) target.key = initialKey;
+      await onPair(target);
     } catch (e) {
       if (e instanceof ApiError && e.status === 0) {
         setError(

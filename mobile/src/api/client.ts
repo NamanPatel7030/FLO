@@ -2,7 +2,8 @@
 import type { ActionKind, ActionValue, AskMode, AskRequest, AskStatus, ComputerSnapshot, InboxItem, PairClaimRequest, PairClaimResponse, PhoneAction, Presence, PresenceStatus } from './types';
 import { parseAction, parseComputer } from '../lib/computer';
 import { normalizeItem } from '../lib/inbox';
-import { normalizeServerUrl } from '../lib/pairing';
+import { normalizeServerUrl, type PairKey } from '../lib/pairing';
+import { needsProof, signAction } from '../lib/proof';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -32,7 +33,16 @@ export interface FloApi {
   getComputer(): Promise<ComputerSnapshot>;
   /** Ask the computer to do something with it (it applies it on its next poll). */
   sendAction(kind: ActionKind, target: string, value?: ActionValue): Promise<PhoneAction>;
+  /**
+   * Right after pairing by QR: prove to the computer that this phone holds the pairing key, so it
+   * starts publishing to it. `deviceName` is exactly the name sent in the claim. Rejects when this
+   * phone has no key.
+   */
+  hello(deviceName: string): Promise<PhoneAction>;
 }
+
+/** The phone's pairing key right now (null: paired by typing the digits, or before keys existed). */
+export type KeySource = () => PairKey | null;
 
 const ASK_STATUSES: readonly AskStatus[] = ['pending', 'taken', 'done', 'failed'];
 
@@ -71,6 +81,9 @@ export function describeError(e: unknown): string {
 }
 
 const DEFAULT_TIMEOUT_MS = 15000;
+
+/** Shown when this phone would have to sign something and has no pairing key. */
+export const PAIR_AGAIN = 'Pair again to approve from your phone: scan the code in Flo on your computer (Settings, Pair your Android phone).';
 
 function joinUrl(server: string, path: string): string {
   return `${server.replace(/\/+$/, '')}${path}`;
@@ -181,7 +194,7 @@ export async function claimPairing(
 }
 
 /** Authenticated client for a paired device. */
-export function createHttpApi(server: string, deviceToken: string, fetchImpl: FetchLike = fetch): FloApi {
+export function createHttpApi(server: string, deviceToken: string, fetchImpl: FetchLike = fetch, pairKey: KeySource = () => null): FloApi {
   const base = server.replace(/\/+$/, '');
   const call = <T>(path: string, init: RequestInit & { timeoutMs?: number } = {}) =>
     request<T>(fetchImpl, joinUrl(base, path), { ...init, token: deviceToken });
@@ -214,8 +227,20 @@ export function createHttpApi(server: string, deviceToken: string, fetchImpl: Fe
       return parseComputer(await call('/api/mobile/state'));
     },
     async sendAction(kind, target, value) {
-      const body = value === undefined ? { kind, target } : { kind, target, value };
+      const body: Record<string, unknown> = value === undefined ? { kind, target } : { kind, target, value };
+      // signed with the key from the QR code; the key itself never leaves the phone. A new ts and
+      // nonce every call, so a retry is a new proof.
+      const key = pairKey();
+      if (key) body.proof = signAction(key, kind, target, value);
+      else if (needsProof(kind)) throw new ApiError(PAIR_AGAIN, 428);
       return parseAction(await call('/api/mobile/actions', { method: 'POST', body: JSON.stringify(body) }));
+    },
+    async hello(deviceName) {
+      const key = pairKey();
+      if (!key) throw new ApiError(PAIR_AGAIN, 428);
+      // the name is inside the signed body only; the outer value stays null (docs/mobile-api.md)
+      const proof = signAction(key, 'hello', key.kid, { name: deviceName });
+      return parseAction(await call('/api/mobile/actions', { method: 'POST', body: JSON.stringify({ kind: 'hello', target: key.kid, value: null, proof }) }));
     },
   };
 }

@@ -68,7 +68,48 @@ internal object FloRoman {
    * aaunga"). Everyday Hindi words go back to small letters; the start of a sentence gets its capital
    * again from the normal cleanup, and names are left alone (they aren't in the list).
    */
-  fun settle(text: String): String = CAPITALISED.replace(text) { m -> if (m.value.lowercase() in EVERYDAY) m.value.lowercase() else m.value }
+  fun settle(text: String): String =
+    respell(CAPITALISED.replace(text) { m -> if (m.value.lowercase() in EVERYDAY) m.value.lowercase() else m.value })
+
+  private val RESPELL_ANY = Regex("\\b(?:cal|a)\\b", RegexOption.IGNORE_CASE)
+  private val LATIN_WORD = Regex("[A-Za-z]+")
+  private val RAH = setOf("raha", "rahe", "rahi")
+
+  /**
+   * Hindi words an English recognizer spells as the English word they sound like: "kal" comes back as
+   * "cal" ("main cal subah aaunga") and "aa rahe" as "a rahe". Only next to a Hindi word, so English
+   * sentences are never touched. (Twin of respell in src/lib/hinglish.ts.)
+   */
+  private fun respell(text: String): String {
+    if (!RESPELL_ANY.containsMatchIn(text)) return text
+    val words = LATIN_WORD.findAll(text).toList()
+    val out = StringBuilder(text)
+    // only spaces between two words make them neighbours
+    fun gap(a: MatchResult, b: MatchResult) = text.substring(a.range.last + 1, b.range.first).let { it.isNotEmpty() && it.all { c -> c == ' ' } }
+    for (i in words.indices.reversed()) {
+      val m = words[i]
+      val w = m.value
+      // the word [steps] away (negative: before), as long as only spaces lie between
+      fun near(steps: Int): String? {
+        val dir = if (steps < 0) -1 else 1
+        var j = i
+        while (j != i + steps) {
+          val a = words.getOrNull(minOf(j, j + dir)) ?: return null
+          val b = words.getOrNull(maxOf(j, j + dir)) ?: return null
+          if (!gap(a, b)) return null
+          j += dir
+        }
+        return words[j].value.lowercase()
+      }
+      val fixed = when {
+        w.equals("cal", ignoreCase = true) && intArrayOf(-2, -1, 1, 2).any { near(it) in EVERYDAY } -> (if (w[0] == 'C') "K" else "k") + "al"
+        w.equals("a", ignoreCase = true) && near(1) in RAH -> if (w == "A") "Aa" else "aa"
+        else -> null
+      }
+      if (fixed != null) out.replace(m.range.first, m.range.last + 1, fixed)
+    }
+    return out.toString()
+  }
 
   private val CONS: Map<Char, String> = mapOf(
     'क' to "k", 'ख' to "kh", 'ग' to "g", 'घ' to "gh", 'ङ' to "n", 'च' to "ch", 'छ' to "chh", 'ज' to "j", 'झ' to "jh", 'ञ' to "n",

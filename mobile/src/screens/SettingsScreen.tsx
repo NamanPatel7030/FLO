@@ -229,6 +229,24 @@ export function SettingsScreen({ onBack, onCustomize, onComputer, onBubble }: { 
       )}
 
       <Text style={styles.section}>Your computer</Text>
+      <Pressable testID="pair-status" accessibilityRole="button" onPress={flo.askPairAgain} style={{ marginBottom: 10 }}>
+        <GlassCard style={styles.rowCard}>
+          <View style={styles.rowIcon}>
+            <Icon name={flo.canAct ? 'check' : 'qr'} size={19} color={flo.canAct ? colors.green : colors.amber} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.rowTitle}>{flo.canAct ? 'This phone can approve and reply' : 'Pair again to approve from your phone'}</Text>
+            <Text style={type.small}>
+              {flo.canAct
+                ? flo.helloConfirmed
+                  ? 'Paired with the code on your computer. Tap to pair again.'
+                  : 'Paired. Waiting for Flo on your computer to confirm this phone.'
+                : 'Scan the code in Flo on your computer (Settings, Pair your Android phone). Notifications, Ask and Dictate work without it.'}
+            </Text>
+          </View>
+          <Icon name="chevron" size={18} color={colors.inkMuted} />
+        </GlassCard>
+      </Pressable>
       <Pressable testID="open-computer-settings" accessibilityRole="button" onPress={onComputer}>
         <GlassCard style={styles.rowCard}>
           <View style={styles.rowIcon}>
@@ -239,7 +257,11 @@ export function SettingsScreen({ onBack, onCustomize, onComputer, onBubble }: { 
             <Text style={type.small} numberOfLines={2}>
               {!pc
                 ? computer.loaded
-                  ? 'Waiting for your computer to check in'
+                  ? !flo.canAct
+                    ? 'Pair again to see and change its settings'
+                    : flo.presence?.status === 'active'
+                      ? "You're at your computer. Its settings show up here when you step away."
+                      : 'Waiting for your computer to check in'
                   : 'Looking for your computer'
                 : `${computerName(pc.computer.platform)}${pc.computer.appVersion ? ` · Flo ${pc.computer.appVersion}` : ''} · ${
                     pcFresh.offline ? 'looks offline' : `updated ${computer.updatedAt ? relativeTime(computer.updatedAt) : ''}`

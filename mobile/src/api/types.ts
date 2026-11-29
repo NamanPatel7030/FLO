@@ -181,7 +181,8 @@ export interface ComputerState {
   /** at most 3; [] when Google isn't connected */
   meetings: Meeting[];
 }
-export type ActionKind = 'todo_done' | 'todo_reopen' | 'approve' | 'reject' | 'setting' | 'reply' | 'choose';
+/** `hello`: the just-paired phone proving to the computer that it holds the pairing key (target = key id). */
+export type ActionKind = 'todo_done' | 'todo_reopen' | 'approve' | 'reject' | 'setting' | 'reply' | 'choose' | 'hello';
 /** `choose`: option labels for each question, in order (`id` = the question's id). */
 export interface ChooseValue {
   id?: string;

@@ -35,7 +35,7 @@ function keep<T>(list: unknown, f: (x: Record<string, unknown>) => T | null): T[
 
 const PLATFORMS: ComputerPlatform[] = ['macos', 'windows', 'linux'];
 const KINDS: SettingKind[] = ['toggle', 'select', 'number', 'text', 'list'];
-const ACTION_KINDS: ActionKind[] = ['todo_done', 'todo_reopen', 'approve', 'reject', 'setting', 'reply', 'choose'];
+const ACTION_KINDS: ActionKind[] = ['todo_done', 'todo_reopen', 'approve', 'reject', 'setting', 'reply', 'choose', 'hello'];
 const SESSION_STATES: SessionState[] = ['working', 'waiting_reply', 'needs_approval', 'done', 'idle'];
 const SESSION_REPLIES: SessionReply[] = ['instant', 'queued', 'answer', 'resume', 'none'];
 
@@ -205,7 +205,7 @@ export interface Pending {
 }
 
 export const pendingKey = (kind: ActionKind, target: string) =>
-  `${kind === 'todo_done' || kind === 'todo_reopen' ? 'todo' : kind === 'setting' ? 'setting' : kind === 'reply' || kind === 'choose' ? 'session' : 'approval'}:${target}`;
+  `${kind === 'hello' ? 'hello' : kind === 'todo_done' || kind === 'todo_reopen' ? 'todo' : kind === 'setting' ? 'setting' : kind === 'reply' || kind === 'choose' ? 'session' : 'approval'}:${target}`;
 
 const GIVE_UP_MS = 90_000;
 /** A reply the computer hasn't confirmed after this long says so instead of spinning. */

@@ -48,6 +48,16 @@ interface FloState {
   /** the last try to reach Flo's server failed for lack of a connection (saved data is showing) */
   offline: boolean;
   pairedNotice: string | null;
+  /**
+   * This phone holds the pairing key from the QR code, so it may approve, reply and change settings
+   * on the computer. False for a phone paired by typing the digits or before keys existed: it shows
+   * "Pair again to approve from your phone" instead.
+   */
+  canAct: boolean;
+  /** the computer confirmed this phone's hello (until then it publishes nothing to it) */
+  helloConfirmed: boolean;
+  /** counts up each time something asks for the pairing scanner (App.tsx opens it) */
+  pairAgainTick: number;
 }
 
 interface FloActions {
@@ -57,6 +67,14 @@ interface FloActions {
   setMuted(group: KindGroup, muted: boolean): void;
   requestPermission(): Promise<void>;
   unpair(): Promise<void>;
+  /** Open the scanner to pair again (keeps the current pairing until the new one works). */
+  askPairAgain(): void;
+  /** Queue a signed hello unless one went out in the last [minGapMs]. */
+  sayHello(minGapMs: number): Promise<void>;
+  /** The computer finished this phone's hello. */
+  confirmHello(): void;
+  /** The computer no longer knows this phone's key: drop it (the app then asks to pair again). */
+  forgetKey(): void;
   dismissBanner(): void;
   clearError(): void;
   clearFocus(): void;
@@ -89,6 +107,15 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [offline, setOffline] = useState(() => mockOffline());
   const [pairedNotice, setPairedNotice] = useState<string | null>(null);
+  const [pairKey, setPairKeyState] = useState<storage.StoredPairKey | null>(null);
+  const [pairAgainTick, setPairAgainTick] = useState(0);
+  // read by the API client each time it signs (never part of a request except as a MAC)
+  const keyRef = useRef<storage.StoredPairKey | null>(null);
+  const setPairKey = useCallback((k: storage.StoredPairKey | null) => {
+    keyRef.current = k;
+    setPairKeyState(k);
+  }, []);
+  const lastHello = useRef(0);
 
   const inboxRef = useRef(inbox);
   inboxRef.current = inbox;
@@ -97,7 +124,7 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
 
   const api: FloApi | null = useMemo(() => {
     if (mockApi) return session ? mockApi : null;
-    return session ? createHttpApi(session.server, session.deviceToken) : null;
+    return session ? createHttpApi(session.server, session.deviceToken, fetch, () => keyRef.current) : null;
   }, [session, mockApi]);
 
   // the voice bubble (other apps) asks questions with this phone's pairing
@@ -117,21 +144,23 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
         setSession(wantsPaired ? MOCK_SESSION : null);
         setPermission({ state: 'granted', canAskAgain: true });
       } else {
+        if (s) setPairKey(await storage.loadPairKey(s.server));
         setSession(s);
         setInbox(cached);
         setPermission(await getPermission().catch(() => ({ state: 'undetermined' as const, canAskAgain: true })));
       }
       setBooting(false);
     })();
-  }, [mock]);
+  }, [mock, setPairKey]);
 
   const signOutLocally = useCallback(async (message?: string) => {
     await storage.clearAll();
+    setPairKey(null);
     setSession(null);
     setInbox([]);
     setPresenceState(null);
     if (message) setError(message);
-  }, []);
+  }, [setPairKey]);
 
   const handleError = useCallback(
     (e: unknown) => {
@@ -286,27 +315,47 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
     async (target: PairTarget) => {
       setError(null);
       let res;
+      let pushToken: string | undefined;
+      const name = deviceName();
       if (mockApi) {
         res = await mockApi.claim();
       } else {
         await ensureChannels();
-        const pushToken = (await getPushToken()) ?? undefined;
-        res = await claimPairing(target.server, {
-          code: target.code,
-          deviceName: deviceName(),
-          platform: 'android',
-          pushToken,
-        });
-        if (pushToken) await storage.saveLastPushToken(pushToken);
+        pushToken = (await getPushToken()) ?? undefined;
+        // only the six digits go to the server: the key (target.key) is never part of a request
+        res = await claimPairing(target.server, { code: target.code, deviceName: name, platform: 'android', pushToken });
       }
       const s: Session = { server: res.server, deviceToken: res.deviceToken, user: res.user };
-      if (!mockApi) await storage.saveSession(s);
+      if (!mockApi) {
+        // pairing again (to get a key, or with another computer): the old pairing and what it cached go
+        const old = session;
+        if (old) {
+          await storage.clearAll();
+          setInbox([]);
+          setPresenceState(null);
+          if (old.deviceToken !== s.deviceToken) void createHttpApi(old.server, old.deviceToken).unpair().catch(() => undefined);
+        }
+        if (pushToken) await storage.saveLastPushToken(pushToken);
+        await storage.saveSession(s);
+        // the key from the QR code stays on this phone (Keystore-backed), per server
+        const key: storage.StoredPairKey | null = target.key ? { ...target.key, server: s.server, name, hello: false } : null;
+        if (key) await storage.savePairKey(key);
+        else await storage.clearPairKey();
+        setPairKey(key);
+        if (key) {
+          // tell the computer this phone holds the key; Computer.tsx retries until it is confirmed
+          lastHello.current = Date.now();
+          void createHttpApi(s.server, s.deviceToken, fetch, () => key).hello(name).catch(() => {
+            lastHello.current = 0;
+          });
+        }
+      }
       setSession(s);
       setPairedNotice(res.user.name ? `Paired with ${res.user.name.split(' ')[0]}'s computer` : 'Paired with your computer');
       // Ask for notification permission right after a successful pair.
       if (!mockApi) setPermission(await askPermission().catch(() => permission));
     },
-    [mockApi, permission],
+    [mockApi, permission, session, setPairKey],
   );
 
   const setPresence = useCallback(
@@ -350,6 +399,38 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
     await signOutLocally();
   }, [api, signOutLocally]);
 
+  const sayHello = useCallback(
+    async (minGapMs: number) => {
+      const key = keyRef.current;
+      if (!api || mock || !key || key.hello) return;
+      if (Date.now() - lastHello.current < minGapMs) return;
+      lastHello.current = Date.now();
+      try {
+        await api.hello(key.name || deviceName());
+      } catch (e) {
+        if (e instanceof ApiError && e.isUnauthorized) handleError(e);
+        // anything else: not confirmed yet, the next poll tries again
+      }
+    },
+    [api, mock, handleError],
+  );
+
+  const confirmHello = useCallback(() => {
+    const key = keyRef.current;
+    if (!key || key.hello) return;
+    const next = { ...key, hello: true };
+    setPairKey(next);
+    void storage.savePairKey(next).catch(() => undefined);
+  }, [setPairKey]);
+
+  const forgetKey = useCallback(() => {
+    if (!keyRef.current) return;
+    setPairKey(null);
+    void storage.clearPairKey();
+  }, [setPairKey]);
+
+  const askPairAgain = useCallback(() => setPairAgainTick((n) => n + 1), []);
+
   useEffect(() => {
     if (!pairedNotice) return;
     const t = setTimeout(() => setPairedNotice(null), 3500);
@@ -372,6 +453,13 @@ export function FloProvider({ children }: { children: React.ReactNode }) {
     error,
     offline,
     pairedNotice,
+    canAct: mock || !!pairKey,
+    helloConfirmed: mock || !!pairKey?.hello,
+    pairAgainTick,
+    askPairAgain,
+    sayHello,
+    confirmHello,
+    forgetKey,
     pair,
     refresh,
     setPresence,

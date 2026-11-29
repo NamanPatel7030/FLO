@@ -67,7 +67,32 @@ const EVERYDAY = new Set([...table(HINGLISH_WORDS).values()].filter((v) => v ===
  * again from the normal cleanup, and names are left alone (they aren't in the list).
  */
 export function hinglishCase(text: string): string {
-  return text.replace(/(?<![\p{L}\p{M}])\p{Lu}\p{Ll}+(?![\p{L}\p{M}])/gu, (w) => (EVERYDAY.has(w.toLowerCase()) ? w.toLowerCase() : w));
+  const settled = text.replace(/(?<![\p{L}\p{M}])\p{Lu}\p{Ll}+(?![\p{L}\p{M}])/gu, (w) => (EVERYDAY.has(w.toLowerCase()) ? w.toLowerCase() : w));
+  return respell(settled);
+}
+
+/**
+ * Hindi words an English recognizer spells as the English word they sound like: "kal" comes back as
+ * "cal" ("main cal subah aaunga") and "aa rahe" as "a rahe". Only next to a Hindi word, so English
+ * sentences are never touched ("cal": a Hindi word within two words, with only spaces between).
+ */
+function respell(text: string): string {
+  if (!/\b(?:cal|a)\b/i.test(text)) return text;
+  const hindi = (w: string | undefined) => !!w && EVERYDAY.has(w.toLowerCase());
+  // words and the gaps between them, alternating (a gap first, possibly empty)
+  const parts = text.split(/([A-Za-z]+)/);
+  for (let i = 1; i < parts.length; i += 2) {
+    const w = parts[i];
+    // the word [steps] away (negative: before), as long as only spaces lie between
+    const near = (steps: number) => {
+      const dir = steps < 0 ? -1 : 1;
+      for (let j = i; j !== i + 2 * steps; j += 2 * dir) if (!/^ +$/.test(parts[j + dir] ?? '')) return undefined;
+      return parts[i + 2 * steps];
+    };
+    if (/^cal$/i.test(w) && [-2, -1, 1, 2].some((d) => hindi(near(d)))) parts[i] = (w[0] === 'C' ? 'K' : 'k') + 'al';
+    else if (/^a$/i.test(w) && /^(?:raha|rahe|rahi)$/i.test(near(1) ?? '')) parts[i] = w === 'A' ? 'Aa' : 'aa';
+  }
+  return parts.join('');
 }
 
 const CONS: Record<string, string> = {

@@ -12,7 +12,7 @@ import { useVoice, type Voice } from '../lib/voice';
 import { useComputer } from '../state/Computer';
 import { useFlo } from '../state/FloContext';
 import { GlassButton, IconButton, PrimaryButton, tap } from '../ui/Buttons';
-import { ActionNotice, EmptyState, NoComputer, ScreenHeader } from '../ui/ComputerBits';
+import { ActionNotice, EmptyState, NoComputer, PairAgainCard, ScreenHeader } from '../ui/ComputerBits';
 import { GlassCard } from '../ui/Glass';
 import { Icon } from '../ui/Icons';
 import { TAB_BAR_SPACE } from '../ui/TabBar';
@@ -374,6 +374,7 @@ export function NeedsYouScreen() {
         <NoComputer />
       ) : (
         <>
+          <PairAgainCard compact />
           {loose.length > 0 && (
             <View style={{ gap: 12, marginBottom: 12 }}>
               {loose.map((a) => (

@@ -14,7 +14,7 @@ import { spins, statusLine, type SettingChange } from '../lib/settingSync';
 import { useSettingSync } from '../state/SettingSync';
 import { useComputer } from '../state/Computer';
 import { IconButton, tap } from '../ui/Buttons';
-import { ActionNotice, ComputerLine, NoComputer } from '../ui/ComputerBits';
+import { ActionNotice, ComputerLine, NoComputer, PairAgainCard } from '../ui/ComputerBits';
 import { GlassCard } from '../ui/Glass';
 import { Icon } from '../ui/Icons';
 import { Toggle } from '../ui/Toggle';
@@ -176,6 +176,7 @@ export function ComputerSettingsScreen({ onBack }: { onBack: () => void }) {
         <NoComputer />
       ) : (
         <>
+          <PairAgainCard compact />
           <GlassCard style={styles.scope}>
             <Icon name="laptop" size={18} color={colors.sky} />
             <Text style={styles.scopeText}>

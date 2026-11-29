@@ -6,11 +6,12 @@
 // and every 2.5 s while one of the phone's own changes is on the way.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
-import { ApiError, describeError } from '../api/client';
+import { ApiError, PAIR_AGAIN, describeError } from '../api/client';
 import type { ActionKind, ActionValue, ClaudeSessionView, ComputerState } from '../api/types';
 import { finishedSince, finishedText, liveApprovals, needsYouCount as countNeedsYou, overlay, pendingKey, reconcile, type Pending } from '../lib/computer';
 import { useFlo } from './FloContext';
-import { loadComputerCache, saveComputerCache } from '../lib/storage';
+import { clearComputerCache, loadComputerCache, saveComputerCache } from '../lib/storage';
+import { needsProof, refusal } from '../lib/proof';
 
 interface ComputerCtx {
   /** the snapshot with the phone's own changes on top (null until the computer has published) */
@@ -51,6 +52,9 @@ const WORKING_MS = 10_000;
 const QUESTION_MS = 5_000;
 const PENDING_MS = 2_500;
 const SENT_SHOW_MS = 8_000;
+/** a hello nobody picked up is sent again after this long; one the computer refused, less often */
+const HELLO_RETRY_MS = 60_000;
+const HELLO_RETRY_FAILED_MS = 5 * 60_000;
 
 export function ComputerProvider({ children }: { children: React.ReactNode }) {
   const flo = useFlo();
@@ -79,10 +83,26 @@ export function ComputerProvider({ children }: { children: React.ReactNode }) {
       setUpdatedAt(snap.updatedAt);
       // kept for offline: to-dos and computer settings still open without a connection
       if (!flo.mock && snap.state) void saveComputerCache({ state: snap.state, updatedAt: snap.updatedAt });
+      // no snapshot is normal while you're at the computer: nothing old (approvals least of all) is kept across it
+      if (!flo.mock && !snap.state) void clearComputerCache();
+      // the hello this phone sent after pairing: confirmed, refused, or still to (re)send
+      if (!flo.mock && flo.canAct) {
+        const hellos = snap.actions.filter((a) => a.kind === 'hello');
+        const failed = hellos.filter((a) => a.status === 'failed');
+        if (hellos.some((a) => a.status === 'done')) flo.confirmHello();
+        else if (hellos.some((a) => a.status === 'pending' || a.status === 'taken')) {
+          /* on its way: the computer picks it up on its next poll */
+        } else if (failed.some((a) => refusal(a.message) === 'unknown')) {
+          flo.forgetKey();
+          setNotice(failed.find((a) => refusal(a.message) === 'unknown')?.message ?? null);
+        } else if (!flo.helloConfirmed) void flo.sayHello(failed.length ? HELLO_RETRY_FAILED_MS : HELLO_RETRY_MS);
+      }
       const at = Date.now();
       const r = reconcile(pendingRef.current, snap, at);
       setPending(r.pending);
       if (r.failures.length) setNotice(r.failures[r.failures.length - 1]);
+      // "This phone's pairing is no longer known to your computer": the key is useless now
+      if (r.failures.some((m) => refusal(m) === 'unknown')) flo.forgetKey();
       if (r.confirmations.length) {
         setSent((cur) => {
           const next = { ...cur };
@@ -107,7 +127,7 @@ export function ComputerProvider({ children }: { children: React.ReactNode }) {
       setLoaded(true);
       setNow(Date.now());
     }
-  }, [api]);
+  }, [api, flo.mock, flo.canAct, flo.helloConfirmed, flo.confirmHello, flo.forgetKey, flo.sayHello]);
 
   // signed out / switched account: forget everything
   useEffect(() => {
@@ -156,6 +176,16 @@ export function ComputerProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newest]);
 
+  // "I'm away" / "I'm back": the computer starts or stops publishing, so look again soon instead of
+  // showing the old answer for up to 20 s
+  const presence = flo.presence?.status;
+  useEffect(() => {
+    if (!api || !active || !presence) return;
+    const t = setTimeout(() => void refresh(), 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presence]);
+
   // keep "expires in", expired questions and "hasn't picked this up yet" current
   const ticking = waitingQuestions > 0 || pending.some((p) => p.key.startsWith('session:')) || Object.keys(sent).length > 0;
   useEffect(() => {
@@ -178,6 +208,11 @@ export function ComputerProvider({ children }: { children: React.ReactNode }) {
   const act = useCallback(
     async (kind: ActionKind, target: string, value?: ActionValue) => {
       if (!api) return;
+      // approving, replying and settings need the key from the computer's QR code
+      if (needsProof(kind) && !flo.canAct) {
+        setNotice(PAIR_AGAIN);
+        return;
+      }
       const key = pendingKey(kind, target);
       const p: Pending = { key, kind, target, value: value ?? null, createdAt: Date.now() };
       setPending((cur) => [...cur.filter((x) => x.key !== key), p]);
@@ -195,7 +230,7 @@ export function ComputerProvider({ children }: { children: React.ReactNode }) {
         setNotice(describeError(e));
       }
     },
-    [api],
+    [api, flo.canAct],
   );
 
   const state = useMemo(() => (raw ? overlay(raw, pending, now) : null), [raw, pending, now]);

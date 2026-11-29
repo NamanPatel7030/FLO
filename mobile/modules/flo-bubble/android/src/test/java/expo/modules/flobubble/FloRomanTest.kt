@@ -17,6 +17,17 @@ class FloRomanTest {
     }
   }
 
+  /** "cal" for "kal", random capitals: what an English recognizer makes of Hinglish (shared with jest). */
+  @Test
+  fun settleCases() {
+    val f = listOf(File("../hinglish-cases.json"), File("modules/flo-bubble/hinglish-cases.json")).first { it.exists() }
+    val a = JSONObject(f.readText()).getJSONArray("settle")
+    for (i in 0 until a.length()) {
+      val c = a.getJSONArray(i)
+      assertEquals("settle(${c.getString(0)})", c.getString(1), FloRoman.settle(c.getString(0)))
+    }
+  }
+
   @Test
   fun dictationIsTypedInEnglishLetters() {
     assertEquals(

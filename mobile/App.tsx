@@ -153,7 +153,8 @@ function Root() {
         return;
       }
       const t = url ? parsePairPayload(url) : null;
-      if (t && !flo.session) {
+      // already paired: only a link that carries a pairing key is worth pairing again for
+      if (t && (!flo.session || t.key)) {
         setPrefill(t);
         setRoute('code');
       }
@@ -163,6 +164,15 @@ function Root() {
     return () => sub.remove();
   }, [flo.session]);
 
+  // "Pair again to approve from your phone": the scanner, with the current pairing kept until it works.
+  useEffect(() => {
+    if (flo.pairAgainTick > 0) setRoute('scan');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flo.pairAgainTick]);
+
+  // leaving the scanner / code entry: back to where a paired phone came from
+  const leavePairing = (): Route => (flo.session ? lastTab.current : 'welcome');
+
   // Android back button.
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -170,11 +180,12 @@ function Root() {
       if (route === 'customize' || route === 'computer' || route === 'bubble') return setRoute(flo.session ? 'settings' : 'welcome'), true;
       if (route === 'voice') return setRoute(flo.session ? lastTab.current : 'welcome'), true;
       if (route === 'settings' || route === 'todos' || route === 'needs') return setRoute(flo.session ? 'home' : 'welcome'), true;
-      if (route === 'scan' || route === 'code') return setRoute('welcome'), true;
+      if (route === 'scan' || route === 'code') return setRoute(leavePairing()), true;
       return false;
     });
     return () => sub.remove();
-  }, [route]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route, flo.session]);
 
   const pair = async (t: PairTarget) => {
     await flo.pair(t);
@@ -193,14 +204,15 @@ function Root() {
   switch (route) {
     case 'scan':
       screen = (
-        <ScanScreen simulate={!native} onBack={() => setRoute('welcome')} onEnterCode={() => setRoute('code')} onPair={pair} />
+        <ScanScreen simulate={!native} onBack={() => setRoute(leavePairing())} onEnterCode={() => setRoute('code')} onPair={pair} />
       );
       break;
     case 'code':
       screen = (
         <EnterCodeScreen
-          onBack={() => setRoute('welcome')}
+          onBack={() => setRoute(leavePairing())}
           onPair={pair}
+          initialKey={prefill.key}
           initialServer={prefill.server ?? ''}
           initialCode={prefill.code ?? (flo.mock ? '483920' : '')}
         />

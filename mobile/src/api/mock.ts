@@ -309,6 +309,10 @@ export function createMockApi(): FloApi & { claim(): Promise<PairClaimResponse> 
       applyLater(a);
       return { ...a };
     },
+    async hello() {
+      await wait(300);
+      return { id: String(Date.now()), kind: 'hello', target: 'mock', value: null, status: 'done', message: 'This phone can now approve and reply from Flo.', createdAt: new Date().toISOString() };
+    },
     async getAsk(id) {
       await wait(900);
       const r = asks.get(id);

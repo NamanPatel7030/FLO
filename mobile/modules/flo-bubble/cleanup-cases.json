@@ -1,8 +1,8 @@
 {
   "_": "Shared cases for dictation cleanup: src/lib/cleanup.ts (jest) and FloCleanup.kt (gradle unit test) must both pass every one.",
   "clean": [
-    { "in": "Namaste main cal Subah 10:00 Baje aapke ghar aaunga.", "lang": "en-IN", "romanize": true, "out": "Namaste main cal subah 10:00 baje aapke ghar aaunga." },
-    { "in": "Kya aap Aaj office a rahe hain please mujhe call karo.", "lang": "en-IN", "romanize": true, "out": "Kya aap aaj office a rahe hain please mujhe call karo." },
+    { "in": "Namaste main cal Subah 10:00 Baje aapke ghar aaunga.", "lang": "en-IN", "romanize": true, "out": "Namaste main kal subah 10:00 baje aapke ghar aaunga." },
+    { "in": "Kya aap Aaj office a rahe hain please mujhe call karo.", "lang": "en-IN", "romanize": true, "out": "Kya aap aaj office aa rahe hain please mujhe call karo." },
     { "in": "Priya ko Kal call karna Monday ko", "lang": "en-IN", "romanize": true, "out": "Priya ko kal call karna Monday ko." },
     { "in": "मुझे कल मीटिंग में जाना है और रिपोर्ट भेजनी है", "lang": "hi-IN", "romanize": true, "out": "Mujhe kal meeting mein jana hai aur report bhejni hai." },
     { "in": "ठीक है", "lang": "hi-IN", "romanize": true, "out": "Theek hai" },

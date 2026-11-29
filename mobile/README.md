@@ -12,6 +12,7 @@ App.tsx                     routing, transitions, toast, deep links (flo-pair://
 src/api/client.ts           HTTP client (pair/claim, presence, device, inbox, unpair)
 src/api/mock.ts             ?mock mode (web preview with demo data)
 src/lib/pairing.ts          flo-pair:// parsing, code + server URL validation
+src/lib/proof.ts            signs what the phone asks the computer to do (pairing key from the QR code, HMAC-SHA256)
 src/lib/inbox.ts            inbox normalise / merge / dedupe
 src/lib/kinds.ts            kind → group, colour, Android channel
 src/notifications/push.ts   channels, POST_NOTIFICATIONS, FCM token, listeners
@@ -141,6 +142,7 @@ The bubble only really runs on Android, so test it there (an API 34+ "Google API
 - **Foreground.** While the app is open, the system heads-up is suppressed and an in-app banner is shown instead. Muted kinds show nothing, and the inbox refreshes.
 - **Mutes** live on the device. They filter the inbox and silence in-app banners. Lock-screen pushes for a kind can be silenced through its Android channel ("Android notification settings" in Settings).
 - **Token refresh.** When FCM rotates the token, the app calls `POST /api/mobile/device { pushToken }`. On each launch the current token is compared with the last one sent.
+- **Who may act on the computer.** The QR code on the computer carries a key (`kid` + `k`) that never reaches Flo's server. The phone keeps it in the Android Keystore (expo-secure-store), says a signed `hello` right after pairing, and signs every approve / reject / reply / choice / setting (`src/lib/proof.ts`, contract in `docs/mobile-api.md`). A phone paired by typing the digits, or before 0.9.0, has no key: it shows "Pair again to approve from your phone" (Sessions, Flo on your computer, Settings) and keeps notifications, Ask and Dictate. No snapshot from the computer is normal while you're at it ("You're at your computer").
 - **401 from the server** (device removed on the Mac) signs the phone out and returns to the pairing screen.
 - **Polling.** Presence and the inbox (`?after=<newest id>`) refresh every 30 s while the app is in the foreground, on resume, and on pull to refresh.
 - **Security.** The device token is stored in the Android Keystore through `expo-secure-store`. The camera is used only to scan the QR code. Storage permissions are stripped from the manifest; `RECORD_AUDIO` is used only while you talk (in-app or to the bubble). The bubble adds `ACCESS_NETWORK_STATE` (online check) and a launcher-intent `<queries>` (the hide-in-apps list), not `QUERY_ALL_PACKAGES`. The bubble service keeps its own copy of the device token encrypted with an Android Keystore key (`FloVault.kt`), and the app opts out of Android backups (`allowBackup: false`), so neither the token nor the bubble's Recent list leaves the phone.

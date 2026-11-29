@@ -177,5 +177,60 @@
    "Send it कल सुबह",
    "Send it kal subah"
   ]
+ ],
+ "settle_": "Hinglish heard by an English recognizer (FloRoman.settle / hinglishCase): random capitals go, and Hindi words it spelled as English ones come back.",
+ "settle": [
+  [
+   "Namaste main cal Subah 10:00 Baje aapke ghar aaunga",
+   "namaste main kal subah 10:00 baje aapke ghar aaunga"
+  ],
+  [
+   "mujhe cal meeting mein jana hai",
+   "mujhe kal meeting mein jana hai"
+  ],
+  [
+   "Cal milte hain",
+   "Kal milte hain"
+  ],
+  [
+   "kya aap aaj office a rahe hain",
+   "kya aap aaj office aa rahe hain"
+  ],
+  [
+   "main a rahi hoon",
+   "main aa rahi hoon"
+  ],
+  [
+   "I studied at Cal State for a year",
+   "I studied at Cal State for a year"
+  ],
+  [
+   "Send me a report, cal me later",
+   "Send me a report, cal me later"
+  ],
+  [
+   "a raha",
+   "aa raha"
+  ],
+  [
+   "This is a test",
+   "This is a test"
+  ],
+  [
+   "hai. Cal Newport",
+   "hai. Cal Newport"
+  ],
+  [
+   "cal",
+   "cal"
+  ],
+  [
+   "Meeting cal ko hai",
+   "Meeting kal ko hai"
+  ],
+  [
+   "the cal, hai",
+   "the cal, hai"
+  ]
  ]
 }

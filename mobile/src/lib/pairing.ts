@@ -3,11 +3,28 @@ export const DEFAULT_SERVER = 'https://flo.hellonaman.com';
 
 // Pairing payload parsing: `flo-pair://<host>/<code>` and manual code entry.
 
+/**
+ * The key the computer made when it showed the pairing QR code. It reaches the phone only through
+ * the camera (never the server) and signs everything this phone asks the computer to do (lib/proof.ts).
+ */
+export interface PairKey {
+  /** key id: 16 lowercase hex characters */
+  kid: string;
+  /** the key: 32 bytes as base64url without padding (43 characters) */
+  k: string;
+}
+const KID = /^[0-9a-f]{16}$/;
+const KEY = /^[A-Za-z0-9_-]{43}$/;
+export const isPairKey = (v: unknown): v is PairKey =>
+  !!v && typeof v === 'object' && KID.test(String((v as PairKey).kid)) && KEY.test(String((v as PairKey).k));
+
 export interface PairTarget {
   /** Absolute base URL of the Flo server, no trailing slash. */
   server: string;
   /** Six digits, no separators. */
   code: string;
+  /** Only from a scanned QR code of a current desktop app. Typing the digits carries no key. */
+  key?: PairKey;
 }
 
 /** Strip everything except digits ("483 920" -> "483920"). */
@@ -59,8 +76,9 @@ export function normalizeServerUrl(input: string): string | null {
 }
 
 /**
- * Parse the QR payload `flo-pair://<host>/<code>`.
- * Also tolerates `flo-pair://<host>/<code>?scheme=http` and a URL-encoded
+ * Parse the QR payload `flo-pair://<host>/<code>?scheme=https&kid=<16 hex>&k=<43 base64url>`.
+ * `kid` + `k` are the pairing key (both present and well-formed, or the pairing has no key: an
+ * older desktop). Also tolerates `flo-pair://<host>/<code>?scheme=http` and a URL-encoded
  * code ("483%20920"). Returns null if it isn't a valid Flo pairing payload.
  */
 export function parsePairPayload(payload: string): PairTarget | null {
@@ -77,13 +95,21 @@ export function parsePairPayload(payload: string): PairTarget | null {
   if (!isValidCode(codePart)) return null;
 
   let scheme: string = defaultSchemeFor(host);
+  let kid = '';
+  let key = '';
   if (query) {
     for (const pair of query.split('&')) {
-      const [k, v] = pair.split('=');
+      const eq = pair.indexOf('=');
+      const k = eq < 0 ? pair : pair.slice(0, eq);
+      const v = eq < 0 ? '' : pair.slice(eq + 1);
       if (k === 'scheme' && (v === 'http' || v === 'https')) scheme = v;
+      else if (k === 'kid') kid = v;
+      else if (k === 'k') key = v;
     }
   }
   const server = normalizeServerUrl(`${scheme}://${host}${basePath ?? ''}`);
   if (!server) return null;
-  return { server, code: normalizeCode(codePart) };
+  const target: PairTarget = { server, code: normalizeCode(codePart) };
+  if (KID.test(kid) && KEY.test(key)) target.key = { kid, k: key };
+  return target;
 }
